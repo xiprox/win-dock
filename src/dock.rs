@@ -22,7 +22,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -66,9 +66,9 @@ const MARGIN: f32 = 8.0;
 const LABEL_BAND: f32 = 46.0;
 const TRAY_CELL: f32 = 26.0;
 const STATUS_CELL: f32 = 34.0;
-/// Hovered app icons grow by just a touch (macOS-style magnification is off by default
-/// there too).
-const HOVER_SCALE: f32 = 1.06;
+/// Growth of the hovered app icon. Off (1.0): the icon light is the hover feedback.
+/// Above 1.0 brings growth back (1.06 was "just a touch"); a candidate for settings.
+const HOVER_SCALE: f32 = 1.0;
 
 /// Exact pixel size of the Start logo: two squares and a gap, so it never lands on a
 /// half pixel.
@@ -205,6 +205,8 @@ struct Dock {
     bar_r: f32,
     hover: Option<usize>,
     tracking: bool,
+    /// Scene id of the item under a held mouse button (for the press effect).
+    pressed: Option<String>,
     flashing: HashSet<isize>,
     foreground: HWND,
     status: status::Shared,
@@ -290,6 +292,7 @@ pub fn run(opts: Options) {
             bar_r: 0.0,
             hover: None,
             tracking: false,
+            pressed: None,
             flashing: HashSet::new(),
             foreground: GetForegroundWindow(),
             status,
@@ -346,6 +349,13 @@ fn shutdown() {
         }
     });
     let tray_on = with_dock(|d| d.tray_on).unwrap_or(false);
+    if tray_on {
+        // Everything we got was forwarded to explorer already; as insurance, have the
+        // established icon owners re-add (they'll reach explorer once our window is gone,
+        // so this is sent after stop() below). Collect them now, while we still know them.
+        tray::reassert_topmost();
+    }
+    let owners = tray::established_owners();
     tray::stop();
     let taskbar = with_dock(|d| {
         d.unregister_appbar();
@@ -360,8 +370,9 @@ fn shutdown() {
         t.restore();
     }
     if tray_on {
-        // Explorer's tray is first in line again: have apps re-add anything it missed.
-        tray::broadcast_taskbar_created();
+        // Explorer's tray is first in line again: have established apps re-add anything
+        // it missed (not a system-wide broadcast: that can crash apps mid-startup).
+        tray::send_taskbar_created_to(&owners);
     }
     log!("dock: shut down cleanly");
 }
@@ -974,10 +985,10 @@ impl Dock {
             }
             self.tracking = true;
         }
-        let xf = x as f32;
-        let light = (xf >= self.bar_l && xf <= self.bar_r).then(|| (xf, self.s(PAD_TOP + ICON / 2.0)));
-        self.scene.set_light(light);
         let h = self.hit(x, y);
+        // The icon light follows the cursor while it's on an app icon.
+        let on_app = matches!(h.map(|i| &self.items[i].kind), Some(Kind::App(_)));
+        self.scene.set_light(on_app.then(|| (x as f32, self.s(PAD_TOP + ICON / 2.0))));
         if h == self.hover {
             return Action::None;
         }
@@ -991,6 +1002,35 @@ impl Dock {
             return Action::Tray(k, TrayMouse::Move, pt);
         }
         Action::None
+    }
+
+    /// Scene id of a pressable item.
+    fn item_id(&self, idx: usize) -> Option<String> {
+        match &self.items.get(idx)?.kind {
+            Kind::Start => Some("start".into()),
+            Kind::App(i) => Some(format!("app:{}", self.apps[*i].id)),
+            Kind::Tray(k) => Some(format!("tray:{k:?}")),
+            _ => None,
+        }
+    }
+
+    fn on_press(&mut self, x: i32, y: i32) {
+        self.release();
+        if let Some(id) = self.hit(x, y).and_then(|i| self.item_id(i)) {
+            self.scene.press(&id, true);
+            self.pressed = Some(id);
+            // Keep getting mouse input until the button comes up, even off the dock.
+            unsafe { SetCapture(self.hwnd) };
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(id) = self.pressed.take() {
+            self.scene.press(&id, false);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
     }
 
     fn on_leave(&mut self) {
@@ -1346,7 +1386,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 menu::close();
                 return LRESULT(0);
             }
-            match with_dock(|d| d.on_click(get_x_lparam(lp.0), get_y_lparam(lp.0), msg, 0)) {
+            match with_dock(|d| {
+                d.release();
+                d.on_click(get_x_lparam(lp.0), get_y_lparam(lp.0), msg, 0)
+            }) {
                 Some(a) => a,
                 None => return defer_input(hwnd, msg, wp, lp),
             }
@@ -1363,6 +1406,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(a) => a,
                 None => return defer_input(hwnd, msg, wp, lp),
             }
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            if !menu::is_open() {
+                with_dock(|d| d.on_press(get_x_lparam(lp.0), get_y_lparam(lp.0)));
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            with_dock(|d| {
+                if let Some(id) = d.pressed.take() {
+                    d.scene.press(&id, false);
+                }
+            });
+            return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_DPICHANGED => {

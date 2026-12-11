@@ -73,10 +73,8 @@ pub struct Scene {
     _target: DesktopWindowTarget,
     backdrop: SpriteVisual,
     tint: ShapeVisual,
-    glow: SpriteVisual,
-    glow_brush: CompositionRadialGradientBrush,
-    rim: ShapeVisual,
-    rim_brush: CompositionRadialGradientBrush,
+    ambient: AmbientLight,
+    light: PointLight,
     light_on: bool,
     items_root: ContainerVisual,
     bar_geom: CompositionRoundedRectangleGeometry,
@@ -124,38 +122,6 @@ impl Scene {
         shape.SetStrokeThickness(1.0)?;
         tint.Shapes()?.Append(&shape)?;
 
-        // Light: a soft glow that follows the cursor inside the bar, and the bar's edge
-        // catching that light (a radial gradient on the border stroke). Both track the
-        // cursor directly; only their appearance fades.
-        let radial = |radius: Vector2, stops: &[(f32, Rgba)]| -> Result<CompositionRadialGradientBrush> {
-            let b = c.CreateRadialGradientBrush()?;
-            b.SetMappingMode(CompositionMappingMode::Absolute)?;
-            b.SetEllipseRadius(radius)?;
-            let cs = b.ColorStops()?;
-            for (o, col) in stops {
-                cs.Append(&c.CreateColorGradientStopWithOffsetAndColor(*o, col.ui())?)?;
-            }
-            Ok(b)
-        };
-        let glow_brush = radial(
-            Vector2 { X: 95.0 * scale, Y: 75.0 * scale },
-            &[(0.0, Rgba(1.0, 1.0, 1.0, 0.15)), (0.45, Rgba(1.0, 1.0, 1.0, 0.06)), (1.0, Rgba(1.0, 1.0, 1.0, 0.0))],
-        )?;
-        let glow = c.CreateSpriteVisual()?;
-        glow.SetBrush(&glow_brush)?;
-        glow.SetClip(&c.CreateGeometricClipWithGeometry(&bar_geom)?)?;
-        glow.SetOpacity(0.0)?;
-        let rim_brush = radial(
-            Vector2 { X: 170.0 * scale, Y: 120.0 * scale },
-            &[(0.0, Rgba(1.0, 1.0, 1.0, 0.6)), (0.5, Rgba(1.0, 1.0, 1.0, 0.18)), (1.0, Rgba(1.0, 1.0, 1.0, 0.0))],
-        )?;
-        let rim = c.CreateShapeVisual()?;
-        let rim_shape = c.CreateSpriteShapeWithGeometry(&bar_geom)?;
-        rim_shape.SetStrokeBrush(&rim_brush)?;
-        rim_shape.SetStrokeThickness(1.0)?;
-        rim.Shapes()?.Append(&rim_shape)?;
-        rim.SetOpacity(0.0)?;
-
         // One pill that snaps to the hovered tray/status item.
         let highlight = c.CreateSpriteVisual()?;
         highlight.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.13).ui())?)?;
@@ -171,10 +137,28 @@ impl Scene {
         let kids = root.Children()?;
         kids.InsertAtTop(&backdrop)?;
         kids.InsertAtTop(&tint)?;
-        kids.InsertAtTop(&glow)?;
-        kids.InsertAtTop(&rim)?;
         kids.InsertAtTop(&highlight)?;
         kids.InsertAtTop(&items_root)?;
+
+        // Light on the app icons: an ambient light keeps them at their normal brightness
+        // (a lit visual is otherwise dark wherever no light reaches), and a point light
+        // hovering just above the hovered icon adds a soft, physically falling-off
+        // highlight on the icon's own pixels. Icons join both lights' targets in sync().
+        let ambient = c.CreateAmbientLight()?;
+        ambient.SetColor(Rgba(1.0, 1.0, 1.0, 1.0).ui())?;
+        ambient.SetIntensity(1.0)?;
+        let light = c.CreatePointLight()?;
+        light.SetColor(Rgba(1.0, 0.98, 0.95, 1.0).ui())?;
+        light.SetCoordinateSpace(&items_root)?;
+        let z = 30.0 * scale;
+        light.SetOffset(Vector3 { X: -10000.0, Y: 0.0, Z: z })?;
+        light.SetConstantAttenuation(1.0)?;
+        light.SetLinearAttenuation(0.0)?;
+        light.SetQuadraticAttenuation(0.0)?;
+        // Full strength straight below the light, gone ~40 px to the side.
+        light.SetMinAttenuationCutoff(z)?;
+        light.SetMaxAttenuationCutoff(50.0 * scale)?;
+        light.SetIntensity(0.0)?;
 
         // Any Offset change on an item slot glides instead of jumping.
         let implicit = c.CreateImplicitAnimationCollection()?;
@@ -195,10 +179,8 @@ impl Scene {
             _target: target,
             backdrop,
             tint,
-            glow,
-            glow_brush,
-            rim,
-            rim_brush,
+            ambient,
+            light,
             light_on: false,
             items_root,
             bar_geom,
@@ -220,29 +202,24 @@ impl Scene {
         let size = Vector2 { X: w, Y: h };
         let _ = self.backdrop.SetSize(size);
         let _ = self.tint.SetSize(size);
-        let _ = self.glow.SetSize(size);
-        let _ = self.rim.SetSize(size);
     }
 
-    /// Moves the light to the cursor (None: fade it out).
+    /// Moves the icon light to the cursor (None: dim it out).
     pub fn set_light(&mut self, at: Option<(f32, f32)>) {
         let _ = (|| -> Result<()> {
             match at {
                 Some((x, y)) => {
-                    let p = Vector2 { X: x, Y: y };
-                    self.glow_brush.SetEllipseCenter(p)?;
-                    self.rim_brush.SetEllipseCenter(p)?;
+                    let z = 30.0 * self.scale;
+                    self.light.SetOffset(Vector3 { X: x, Y: y, Z: z })?;
                     if !self.light_on {
                         self.light_on = true;
-                        self.glow.StartAnimation(h!("Opacity"), &self.scalar(1.0, 140.0)?)?;
-                        self.rim.StartAnimation(h!("Opacity"), &self.scalar(1.0, 140.0)?)?;
+                        self.light.StartAnimation(h!("Intensity"), &self.scalar(0.4, 120.0)?)?;
                     }
                 }
                 None => {
                     if self.light_on {
                         self.light_on = false;
-                        self.glow.StartAnimation(h!("Opacity"), &self.scalar(0.0, 260.0)?)?;
-                        self.rim.StartAnimation(h!("Opacity"), &self.scalar(0.0, 260.0)?)?;
+                        self.light.StartAnimation(h!("Intensity"), &self.scalar(0.0, 200.0)?)?;
                     }
                 }
             }
@@ -310,6 +287,11 @@ impl Scene {
                 dot.SetOpacity(0.0)?;
                 slot.Children()?.InsertAtTop(&sprite)?;
                 slot.Children()?.InsertAtTop(&dot)?;
+                if spec.magnify {
+                    // App icons are the only things the light touches.
+                    self.ambient.Targets()?.Add(&sprite)?;
+                    self.light.Targets()?.Add(&sprite)?;
+                }
                 self.items_root.Children()?.InsertAtTop(&slot)?;
                 // Placed first, then made "glidey", so it doesn't fly in from the corner.
                 slot.SetImplicitAnimations(&self.implicit)?;
@@ -343,10 +325,7 @@ impl Scene {
             let size_changed = iv.size != (w, hgt);
             iv.key = spec.key.clone();
             iv.size = (w, hgt);
-            if spec.magnify && (!iv.magnify || size_changed) {
-                // Grow from the bottom centre, so a hovered icon rises out of its slot.
-                iv.sprite.SetCenterPoint(Vector3 { X: w / 2.0, Y: hgt, Z: 0.0 })?;
-            } else if !spec.magnify && iv.magnify {
+            if !spec.magnify && iv.magnify {
                 iv.sprite.StopAnimation(h!("Scale"))?;
                 iv.sprite.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
                 iv.scale_target = 1.0;
@@ -381,6 +360,10 @@ impl Scene {
         let gone: Vec<String> = self.items.keys().filter(|k| !seen.contains(*k)).cloned().collect();
         for id in gone {
             if let Some(iv) = self.items.remove(&id) {
+                if iv.magnify {
+                    let _ = self.ambient.Targets()?.Remove(&iv.sprite);
+                    let _ = self.light.Targets()?.Remove(&iv.sprite);
+                }
                 iv.slot.StartAnimation(h!("Opacity"), &self.scalar(0.0, 160.0)?)?;
                 self.dying.push((iv.slot, Instant::now()));
             }
@@ -411,8 +394,43 @@ impl Scene {
             };
             sprite.SetSize(Vector2 { X: sw, Y: sh })?;
             sprite.SetOffset(Vector3 { X: ((w - sw) / 2.0).round(), Y: ((hgt - sh) / 2.0).round(), Z: 0.0 })?;
+            // Presses (and any scale) happen around the middle of the content.
+            sprite.SetCenterPoint(Vector3 { X: sw / 2.0, Y: sh / 2.0, Z: 0.0 })?;
         }
         Ok(())
+    }
+
+    /// The click effect: a quick press-in while the button is down, a firm spring back
+    /// on release. Start doesn't move; it darkens while held.
+    pub fn press(&mut self, id: &str, down: bool) {
+        let Some(iv) = self.items.get(id) else { return };
+        let sprite = iv.sprite.clone();
+        let lit = iv.magnify;
+        let _ = (|| -> Result<()> {
+            let c = &self.g.c;
+            if id == "start" {
+                sprite.SetOpacity(if down { 0.55 } else { 1.0 })?;
+                return Ok(());
+            }
+            if down {
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 0.9, Y: 0.9, Z: 1.0 }, &self.g.ease)?;
+                a.SetDuration(ts(70.0))?;
+                sprite.StartAnimation(h!("Scale"), &a)?;
+            } else {
+                // Firm return: past 1.0 by a hair, then settle.
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(0.55, Vector3 { X: 1.035, Y: 1.035, Z: 1.0 }, &self.g.ease)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 }, &self.g.ease)?;
+                a.SetDuration(ts(210.0))?;
+                sprite.StartAnimation(h!("Scale"), &a)?;
+            }
+            if lit && self.light_on {
+                let to = if down { 0.12 } else { 0.4 };
+                self.light.StartAnimation(h!("Intensity"), &self.scalar(to, if down { 60.0 } else { 160.0 })?)?;
+            }
+            Ok(())
+        })();
     }
 
     fn content_surface(&mut self, spec: &ItemSpec, w: f32) -> Option<Surface> {

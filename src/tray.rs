@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, w};
 
 use crate::log;
-use crate::util::{class_name, from_wide, hwnd_from_u32, makelong, process_path, window_pid};
+use crate::util::{from_wide, hwnd_from_u32, makelong, process_path, window_pid};
 
 pub const WM_APP_TRAY_CHANGED: u32 = WM_APP + 2;
 const TIMER_TOPMOST: usize = 1;
@@ -87,6 +87,9 @@ pub struct TrayIcon {
     pub hidden: bool,
     pub pid: u32,
     pub exe: Option<String>,
+    /// When the icon was first added: apps that are still starting up are never sent a
+    /// resync (SPAD.neXt crashed when "TaskbarCreated" arrived mid-initialisation).
+    pub added: std::time::Instant,
 }
 
 struct Tray {
@@ -104,6 +107,42 @@ thread_local! {
 
 static LOGGED_RECT_LAYOUT: AtomicBool = AtomicBool::new(false);
 static LOST_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESYNC_DUE: AtomicBool = AtomicBool::new(false);
+static LAST_RESYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// After explorer held the tray for a while, ask the apps we already know (and only those
+/// past their first 30 s) to re-add their icons, by sending "TaskbarCreated" to their icon
+/// windows directly. A system-wide broadcast reached every app, including ones still
+/// starting up, and crashed SPAD.neXt during its initialisation.
+pub fn resync_known_icons() {
+    let targets = established_owners();
+    send_taskbar_created_to(&targets);
+    log!("tray: resync sent to {} established icon owner(s)", targets.len());
+}
+
+/// Icon windows of apps whose icon has been around for at least 30 s.
+pub fn established_owners() -> Vec<HWND> {
+    TRAY.with(|t| {
+        let Ok(t) = t.try_borrow() else { return Vec::new() };
+        let Some(t) = t.as_ref() else { return Vec::new() };
+        let mut v: Vec<HWND> = Vec::new();
+        for i in &t.icons {
+            if i.added.elapsed().as_secs() >= 30 && !v.contains(&i.hwnd) {
+                v.push(i.hwnd);
+            }
+        }
+        v
+    })
+}
+
+pub fn send_taskbar_created_to(targets: &[HWND]) {
+    let msg = taskbar_created_msg();
+    for h in targets {
+        unsafe {
+            let _ = SendNotifyMessageW(*h, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1)
@@ -383,6 +422,7 @@ fn handle_notify(cds: &COPYDATASTRUCT) -> bool {
                     hidden: false,
                     pid,
                     exe: process_path(pid),
+                    added: std::time::Instant::now(),
                 };
                 apply(&mut icon, &nid, &mut t.serial);
                 log!(
@@ -551,13 +591,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if first != hwnd {
                 if lost_since == 0 {
                     LOST_SINCE.store(now_ms(), Ordering::Relaxed);
-                    log!("tray: explorer's {} is ahead of ours (shell flyout open?)", class_name(first));
                 }
                 reassert_topmost();
             } else if lost_since != 0 {
                 LOST_SINCE.store(0, Ordering::Relaxed);
-                log!("tray: first in line again after {} ms, resyncing icons", now_ms() - lost_since);
-                broadcast_taskbar_created();
+                let gap = now_ms() - lost_since;
+                // Short gaps (a foreground change) almost never lose traffic; only resync
+                // after a real one, and not more than every 20 s.
+                if gap >= 400 {
+                    RESYNC_DUE.store(true, Ordering::Relaxed);
+                    log!("tray: explorer had the tray for {gap} ms, resync due");
+                }
+            }
+            if RESYNC_DUE.load(Ordering::Relaxed) && now_ms() - LAST_RESYNC.load(Ordering::Relaxed) >= 20_000 && first == hwnd {
+                RESYNC_DUE.store(false, Ordering::Relaxed);
+                LAST_RESYNC.store(now_ms(), Ordering::Relaxed);
+                resync_known_icons();
             }
             LRESULT(0)
         }
