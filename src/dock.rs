@@ -315,7 +315,7 @@ pub fn run(opts: Options) {
         });
         if opts.tray {
             let host = with_dock(|d| d.bar_screen_rect()).unwrap_or_default();
-            tray::start(hwnd, host);
+            tray::start(hwnd, host, true);
         }
         let _ = RegisterShellHookWindow(hwnd);
         install_hooks();

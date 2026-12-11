@@ -69,6 +69,10 @@ fn main() {
         }
         return;
     }
+    if has("--selftest-tray") {
+        tray::selftest();
+        return;
+    }
     if has("--list") {
         winlist::dump(Some(&winlist::DesktopOracle::spawn()));
         return;

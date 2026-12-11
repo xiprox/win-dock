@@ -108,6 +108,7 @@ thread_local! {
 static LOGGED_RECT_LAYOUT: AtomicBool = AtomicBool::new(false);
 static LOST_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RESYNC_DUE: AtomicBool = AtomicBool::new(false);
+static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_RESYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// After explorer held the tray for a while, ask the apps we already know (and only those
@@ -183,7 +184,73 @@ fn explorer_tray() -> HWND {
     })
 }
 
-pub fn start(notify: HWND, host_rect: RECT) -> Option<HWND> {
+/// Window properties explorer keeps on its Shell_TrayWnd, mirrored onto ours.
+/// `TaskbandHWND` is the essential one: ITaskbarList::HrInit looks the taskbar up with
+/// FindWindow, finds ours, reads this property to reach the task-button window, and fails
+/// with E_NOTIMPL without it. WPF turns that into a fatal startup error (SPAD.neXt crashed
+/// on every launch). Pointing it at explorer's real taskband sends every taskbar-button
+/// call (progress, overlay badges, thumbnail buttons) straight to explorer.
+const MIRRORED_PROPS: [windows::core::PCWSTR; 8] = [
+    w!("TaskbandHWND"),
+    w!("TaskbarMonitor"),
+    w!("TaskbarDPI_AllTaskbars"),
+    w!("TaskbarDPI_Deskband"),
+    w!("TaskbarDPI_NotificationArea"),
+    w!("AllowConsentToStealFocus"),
+    w!("IsAutoHideEnabled"),
+    w!("TaskbarVisible"),
+];
+
+fn mirror_props(ours: HWND) {
+    let explorer = find_explorer_tray(ours);
+    if explorer.is_invalid() {
+        return;
+    }
+    for name in MIRRORED_PROPS {
+        unsafe {
+            let v = GetPropW(explorer, name);
+            if v.is_invalid() {
+                let _ = RemovePropW(ours, name);
+            } else if GetPropW(ours, name) != v {
+                let _ = SetPropW(ours, name, Some(v));
+            }
+        }
+    }
+}
+
+fn remove_props(ours: HWND) {
+    for name in MIRRORED_PROPS {
+        unsafe {
+            let _ = RemovePropW(ours, name);
+        }
+    }
+}
+
+/// ITaskbarList::HrInit as any app would call it, with our window first in line.
+pub fn taskbarlist_check() -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        let list: ITaskbarList = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+        list.HrInit()
+    }
+}
+
+/// `--selftest-tray`: our Shell_TrayWnd and its mirrored properties, no dock window and
+/// no broadcast; reports whether apps can still initialise ITaskbarList.
+pub fn selftest() {
+    println!("ITaskbarList::HrInit before: {:?}", taskbarlist_check());
+    let Some(hwnd) = start(HWND::default(), RECT::default(), false) else {
+        println!("could not create the tray window");
+        return;
+    };
+    let first = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
+    println!("FindWindow(Shell_TrayWnd) finds ours: {}", first == hwnd);
+    println!("ITaskbarList::HrInit with ours first: {:?}", taskbarlist_check());
+    stop();
+    println!("ITaskbarList::HrInit after: {:?}", taskbarlist_check());
+}
+
+pub fn start(notify: HWND, host_rect: RECT, broadcast: bool) -> Option<HWND> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let wc = WNDCLASSEXW {
@@ -221,11 +288,15 @@ pub fn start(notify: HWND, host_rect: RECT) -> Option<HWND> {
                 rects: Vec::new(),
             })
         });
+        mirror_props(hwnd);
         reassert_topmost();
         SetTimer(Some(hwnd), TIMER_TOPMOST, 100, None);
         let found = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
         log!("tray: fake Shell_TrayWnd={:x}, FindWindow now returns {:x} ({})", hwnd.0 as usize, found.0 as usize, if found == hwnd { "ours" } else { "NOT ours" });
-        broadcast_taskbar_created();
+        if broadcast {
+            log!("tray: ITaskbarList::HrInit check with ours first: {:?}", taskbarlist_check());
+            broadcast_taskbar_created();
+        }
         Some(hwnd)
     }
 }
@@ -235,6 +306,7 @@ pub fn stop() {
     if let Some(t) = state {
         unsafe {
             let _ = KillTimer(Some(t.hwnd), TIMER_TOPMOST);
+            remove_props(t.hwnd);
             let _ = DestroyWindow(t.hwnd);
             for i in t.icons {
                 if let Some(h) = i.hicon {
@@ -586,6 +658,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // lifts its taskbar into the shell's own z-band, above every topmost window, and
             // Shell_NotifyIcon calls go to explorer. We can't outrank that band, so instead:
             // notice the gap, and once we're first again ask every app to re-add its icons.
+            // Keep explorer's taskbar properties mirrored (explorer may restart and the
+            // taskband window then changes).
+            if TICKS.fetch_add(1, Ordering::Relaxed) % 10 == 0 {
+                mirror_props(hwnd);
+            }
             let first = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
             let lost_since = LOST_SINCE.load(Ordering::Relaxed);
             if first != hwnd {
