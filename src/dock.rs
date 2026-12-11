@@ -1,13 +1,15 @@
-//! The dock window: layout, drawing, input, menus, and the glue between the subsystems.
+//! The dock window: layout, input, menus, and the glue between the subsystems. Drawing and
+//! animation live in scene.rs (Windows.UI.Composition).
 //!
-//! Live updates come from three sources, all funnelled into one debounced re-enumeration:
-//!  * WinEvent hooks (show/hide/destroy/name/cloak/minimize/foreground), which also catch
-//!    explorer re-showing its taskbar;
-//!  * the shell hook (RegisterShellHookWindow): HSHELL_FLASH for "needs attention" badges;
-//!  * a 2-second safety timer.
+//! Two windows, both see-through (WS_EX_NOREDIRECTIONBITMAP, so anything without a visual
+//! is transparent):
+//!  * the dock window covers exactly the band the dock reserves as an appbar, so it never
+//!    sits on top of other apps' content;
+//!  * a thin overlay window just above it carries the hover labels, and is only shown
+//!    while the cursor is on the dock.
 //!
-//! The dock registers as an appbar, so maximized windows stop above it, and it gets
-//! ABN_FULLSCREENAPP to get out of the way of games and videos.
+//! Live updates come from WinEvent hooks, the shell hook (HSHELL_FLASH for attention) and a
+//! 2-second safety timer, funnelled into one debounced re-enumeration.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -25,14 +27,15 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use crate::log;
+use crate::menu::{self, MenuItem};
 use crate::pins::{self, Pin};
-use crate::render::{Color, Renderer, rf};
+use crate::scene::{Content, Indicator, ItemSpec, Scene};
 use crate::status::{self, Net};
 use crate::taskbar::{self, TaskbarHider};
 use crate::tray::{self, IconKey, TrayMouse};
 use crate::util::{class_name, from_pwstr, get_x_lparam, get_y_lparam, hiword, loword, wide};
 use crate::winlist::{self, WinInfo};
-use crate::log;
 
 pub struct Options {
     pub hide_taskbar: bool,
@@ -47,20 +50,36 @@ const TIMER_SLOW: usize = 11;
 const TIMER_REBROADCAST: usize = 12;
 const TIMER_INPUT_RETRY: usize = 13;
 const TIMER_RELAYOUT: usize = 14;
+const TIMER_LABEL_HIDE: usize = 15;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
 
 // Logical sizes (multiplied by the DPI scale).
-const ICON: f32 = 48.0;
-const PAD: f32 = 10.0;
-const GAP: f32 = 6.0;
-const DOCK_H: f32 = ICON + 2.0 * PAD + 4.0;
-const HEADROOM: f32 = 46.0;
-const MARGIN: f32 = 6.0;
-const TRAY_CELL: f32 = 28.0;
-const TRAY_ICON: f32 = 18.0;
-const STATUS_CELL: f32 = 32.0;
+const ICON: f32 = 40.0;
+const PAD_TOP: f32 = 12.0; // room for magnified icons to grow into
+const PAD_BOTTOM: f32 = 10.0; // room for the running indicator
+const BAR_H: f32 = ICON + PAD_TOP + PAD_BOTTOM;
+const SIDE: f32 = 14.0;
+const GAP: f32 = 14.0;
+const MARGIN: f32 = 8.0;
+const LABEL_BAND: f32 = 46.0;
+const TRAY_CELL: f32 = 26.0;
+const STATUS_CELL: f32 = 34.0;
+/// Hovered app icons grow by just a touch (macOS-style magnification is off by default
+/// there too).
+const HOVER_SCALE: f32 = 1.06;
+
+/// Exact pixel size of the Start logo: two squares and a gap, so it never lands on a
+/// half pixel.
+pub fn start_logo_px(scale: f32) -> f32 {
+    let (sq, gap) = start_logo_parts(scale);
+    sq * 2.0 + gap
+}
+
+pub fn start_logo_parts(scale: f32) -> (f32, f32) {
+    ((9.0 * scale).round().max(4.0), (2.0 * scale).round().max(1.0))
+}
 
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static DIRTY_POSTED: AtomicBool = AtomicBool::new(false);
@@ -170,7 +189,9 @@ enum Action {
 
 struct Dock {
     hwnd: HWND,
-    r: Renderer,
+    overlay: HWND,
+    overlay_visible: bool,
+    scene: Scene,
     scale: f32,
     mon: RECT,
     /// Bottom edge of the reserved band (normally the monitor bottom).
@@ -180,8 +201,8 @@ struct Dock {
     apps: Vec<App>,
     running_order: Vec<String>,
     items: Vec<Item>,
-    dock_l: f32,
-    dock_r: f32,
+    bar_l: f32,
+    bar_r: f32,
     hover: Option<usize>,
     tracking: bool,
     flashing: HashSet<isize>,
@@ -198,35 +219,48 @@ struct Dock {
     signature: String,
 }
 
-pub fn run(opts: Options) {
+fn register_class(name: PCWSTR, proc: WNDPROC, hinst: HINSTANCE) {
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: proc,
+        hInstance: hinst,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        lpszClassName: name,
+        ..Default::default()
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+fn create_surface_window(class: PCWSTR, hinst: HINSTANCE, r: RECT) -> HWND {
     unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("RustDock"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        let mon = primary_monitor();
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            w!("RustDock"),
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class,
             w!("rust-dock"),
             WS_POPUP,
-            mon.left,
-            mon.bottom - 200,
-            mon.right - mon.left,
-            200,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
             None,
             None,
             Some(hinst),
             None,
         )
-        .expect("create dock window");
+        .expect("create dock window")
+    }
+}
+
+pub fn run(opts: Options) {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        register_class(w!("RustDock"), Some(wndproc), hinst);
+        register_class(w!("RustDockOverlay"), Some(overlay_proc), hinst);
+        let mon = primary_monitor();
+        let first = RECT { left: mon.left, top: mon.bottom - 80, right: mon.right, bottom: mon.bottom };
+        let hwnd = create_surface_window(w!("RustDock"), hinst, first);
+        let overlay = create_surface_window(w!("RustDockOverlay"), hinst, first);
         DOCK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
 
@@ -237,11 +271,13 @@ pub fn run(opts: Options) {
             None
         };
 
-        let vdm = Some(winlist::DesktopOracle::spawn());
+        let scene = Scene::new(hwnd, overlay, scale, (LABEL_BAND * scale).round()).expect("composition");
         let status = status::spawn(hwnd);
         let dock = Dock {
             hwnd,
-            r: Renderer::new().expect("Direct2D"),
+            overlay,
+            overlay_visible: false,
+            scene,
             scale,
             mon,
             bar_bottom: mon.bottom,
@@ -250,8 +286,8 @@ pub fn run(opts: Options) {
             apps: Vec::new(),
             running_order: Vec::new(),
             items: Vec::new(),
-            dock_l: 0.0,
-            dock_r: 0.0,
+            bar_l: 0.0,
+            bar_r: 0.0,
             hover: None,
             tracking: false,
             flashing: HashSet::new(),
@@ -259,7 +295,7 @@ pub fn run(opts: Options) {
             status,
             taskbar: taskbar_hider,
             tray_on: opts.tray,
-            vdm,
+            vdm: Some(winlist::DesktopOracle::spawn()),
             explorer_tray: taskbar::explorer_primary_taskbar().unwrap_or_default(),
             fullscreen: false,
             shellhook_msg: RegisterWindowMessageW(w!("SHELLHOOK")),
@@ -275,7 +311,7 @@ pub fn run(opts: Options) {
             d.refresh_windows(true);
         });
         if opts.tray {
-            let host = with_dock(|d| d.bar_rect()).unwrap_or_default();
+            let host = with_dock(|d| d.bar_screen_rect()).unwrap_or_default();
             tray::start(hwnd, host);
         }
         let _ = RegisterShellHookWindow(hwnd);
@@ -290,11 +326,17 @@ pub fn run(opts: Options) {
             DispatchMessageW(&msg);
         }
         log!("dock: message loop ended");
+        // Visuals first, then the compositor's dispatcher queue, before the process exits.
+        let dock = DOCK.with(|d| d.borrow_mut().take());
+        if let Some(d) = dock {
+            let Dock { scene, .. } = d;
+            let Scene { g, .. } = scene;
+            g.shutdown();
+        }
     }
 }
 
-/// Puts everything back. Runs on WM_DESTROY (menu Quit, Ctrl+C, logoff) and from the
-/// panic hook.
+/// Puts everything back. Runs on WM_DESTROY (menu Quit, Ctrl+C, --quit, logoff).
 fn shutdown() {
     HOOKS.with(|h| {
         for hook in h.borrow_mut().drain(..) {
@@ -307,6 +349,9 @@ fn shutdown() {
     tray::stop();
     let taskbar = with_dock(|d| {
         d.unregister_appbar();
+        unsafe {
+            let _ = DestroyWindow(d.overlay);
+        }
         d.taskbar.take()
     })
     .flatten();
@@ -407,32 +452,22 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
 }
 
-fn show_menu(hwnd: HWND, entries: &[Entry], pt: POINT) -> Option<Cmd> {
-    unsafe {
-        let m = CreatePopupMenu().ok()?;
-        let texts: Vec<Vec<u16>> = entries.iter().map(|e| wide(&e.text.replace('&', "&&"))).collect();
-        for (i, e) in entries.iter().enumerate() {
-            if e.cmd.is_none() && e.text.is_empty() {
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-            } else {
-                let mut f = MF_STRING;
-                if e.checked {
-                    f |= MF_CHECKED;
-                }
-                if e.cmd.is_none() {
-                    f |= MF_GRAYED;
-                }
-                let _ = AppendMenuW(m, f, i + 1, PCWSTR(texts[i].as_ptr()));
-            }
-        }
-        // A menu only closes on outside clicks if its owner is the foreground window.
-        let _ = SetForegroundWindow(hwnd);
-        let r = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN | TPM_NONOTIFY).0, pt.x, pt.y, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(m);
-        let id = r.0 as usize;
-        if id == 0 { None } else { entries.get(id - 1).and_then(|e| e.cmd.clone()) }
-    }
+/// Our own menu (menu.rs), drawn with the dock's compositor; runs modally like
+/// TrackPopupMenu. `pt` is where the menu's bottom edge goes.
+fn show_menu(_hwnd: HWND, entries: &[Entry], pt: POINT) -> Option<Cmd> {
+    let (mut g, scale, mon) = with_dock(|d| (d.scene.g.clone(), d.scale, d.mon))?;
+    let items: Vec<MenuItem> = entries
+        .iter()
+        .map(|e| MenuItem {
+            text: e.text.clone(),
+            enabled: e.cmd.is_some(),
+            checked: e.checked,
+            separator: e.cmd.is_none() && e.text.is_empty(),
+        })
+        .collect();
+    let gap = (6.0 * scale).round() as i32;
+    let idx = menu::show(&mut g, &items, POINT { x: pt.x, y: pt.y - gap }, scale, mon)?;
+    entries.get(idx).and_then(|e| e.cmd.clone())
 }
 
 fn shell_open(target: &str) {
@@ -456,13 +491,13 @@ fn perform(hwnd: HWND, action: Action) {
         Action::Tray(k, m, p) => tray::send_mouse(k, m, p),
         Action::Run(f) => f(),
         Action::Menu(entries, pt) => {
+            with_dock(|d| {
+                d.hover = None;
+                d.update_hover(None);
+            });
             if let Some(cmd) = show_menu(hwnd, &entries, pt) {
                 run_cmd(hwnd, cmd);
             }
-            with_dock(|d| {
-                d.hover = None;
-                d.redraw();
-            });
         }
     }
 }
@@ -528,32 +563,17 @@ fn app_name(aumid: Option<&str>, exe: Option<&str>) -> Option<String> {
     }
 }
 
-fn window_icon(hwnd: HWND) -> Option<HICON> {
-    unsafe {
-        let mut r = 0usize;
-        SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
-        if r == 0 {
-            r = GetClassLongPtrW(hwnd, GCLP_HICON);
-        }
-        if r == 0 { None } else { Some(HICON(r as _)) }
-    }
-}
-
 impl Dock {
     fn s(&self, v: f32) -> f32 {
         (v * self.scale).round()
     }
 
-    fn win_h(&self) -> i32 {
-        self.s(HEADROOM + DOCK_H + MARGIN) as i32
-    }
-
     fn reserve_h(&self) -> i32 {
-        self.s(DOCK_H + MARGIN) as i32
+        self.s(BAR_H + MARGIN) as i32
     }
 
-    /// The dock band in screen coordinates (where the fake taskbar window sits too).
-    fn bar_rect(&self) -> RECT {
+    /// The bar in screen coordinates (where the hidden fake taskbar window sits too).
+    fn bar_screen_rect(&self) -> RECT {
         RECT { left: self.mon.left, top: self.bar_bottom - self.reserve_h(), right: self.mon.right, bottom: self.bar_bottom }
     }
 
@@ -585,20 +605,22 @@ impl Dock {
         }
         self.bar_bottom = abd.rc.bottom;
         self.place_window();
-        tray::set_host_rect(self.bar_rect());
+        tray::set_host_rect(self.bar_screen_rect());
     }
 
     fn place_window(&mut self) {
-        let h = self.win_h();
-        self.win = RECT { left: self.mon.left, top: self.bar_bottom - h, right: self.mon.right, bottom: self.bar_bottom };
-        self.r.resize(self.win.right - self.win.left, h);
+        self.win = self.bar_screen_rect();
+        let (w, h) = (self.win.right - self.win.left, self.win.bottom - self.win.top);
+        let band = self.s(LABEL_BAND) as i32;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), self.win.left, self.win.top, self.win.right - self.win.left, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), self.win.left, self.win.top, w, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.overlay, Some(HWND_TOPMOST), self.win.left, self.win.top - band, w, band, SWP_NOACTIVATE);
         }
+        self.scene.resize(w as f32, h as f32);
     }
 
-    /// Re-enumerates windows and regroups them into apps. Redraws only if something the
-    /// dock shows actually changed.
+    /// Re-enumerates windows and regroups them into apps. Updates the scene only if
+    /// something the dock shows actually changed.
     fn refresh_windows(&mut self, force: bool) {
         let wins = winlist::enumerate(self.vdm.as_ref());
         KNOWN.with(|k| {
@@ -608,9 +630,7 @@ impl Dock {
         });
         self.flashing.retain(|h| wins.iter().any(|w| w.hwnd.0 as isize == *h));
         self.foreground = unsafe { GetForegroundWindow() };
-        if let Some(h) = self.flashing.iter().copied().find(|h| *h == self.foreground.0 as isize) {
-            self.flashing.remove(&h);
-        }
+        self.flashing.remove(&(self.foreground.0 as isize));
 
         let mut apps: Vec<App> = self
             .pins
@@ -659,7 +679,7 @@ impl Dock {
     }
 
     fn signature(&self) -> String {
-        let mut s = format!("fg={:?};fl={:?};", self.foreground.0, self.flashing.len());
+        let mut s = format!("fg={:?};fl={:?};", self.foreground.0, self.flashing);
         for a in &self.apps {
             s.push_str(&a.id);
             for w in &a.windows {
@@ -670,315 +690,280 @@ impl Dock {
         s
     }
 
+    /// Positions every item in dock-window coordinates (the bar spans y 0..BAR_H).
     fn layout(&mut self) {
-        let s = self.scale;
         let win_w = (self.win.right - self.win.left) as f32;
-        let win_h = self.win_h() as f32;
-        let bottom = win_h - self.s(MARGIN);
-        let top = bottom - self.s(DOCK_H);
-        let icon_t = top + self.s(PAD);
+        let icon_t = self.s(PAD_TOP);
         let icon_b = icon_t + self.s(ICON);
+        let icon = self.s(ICON);
+        let gap = self.s(GAP);
         let mut items: Vec<Item> = Vec::new();
-        let mut x = 0.0f32;
-        let mut push = |kind: Kind, w: f32, t: f32, b: f32, x: &mut f32| {
-            items.push(Item { kind, l: *x, t, r: *x + w, b });
-            *x += w;
-        };
-        push(Kind::Start, self.s(ICON), icon_t, icon_b, &mut x);
-        x += self.s(GAP);
+
+        // The Start logo sits with the same gap to the bar's left, top and bottom edges,
+        // at its exact pixel size (two squares and a gap).
+        let logo = start_logo_px(self.scale);
+        let m = ((self.s(BAR_H) - logo) / 2.0).round();
+        let start_l = m - self.s(SIDE);
+        items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
+        // ...and the same space on its right before the first app.
+        let mut x = start_l + logo + m;
         for i in 0..self.apps.len() {
-            push(Kind::App(i), self.s(ICON), icon_t, icon_b, &mut x);
-            x += self.s(GAP);
+            items.push(Item { kind: Kind::App(i), l: x, t: icon_t, r: x + icon, b: icon_b });
+            x += icon + gap;
         }
-        x += self.s(4.0);
-        push(Kind::Sep, self.s(1.0), icon_t + self.s(6.0), icon_b - self.s(6.0), &mut x);
-        x += self.s(10.0);
+        x += self.s(2.0);
+        let sep_w = self.s(1.0).max(1.0);
+        items.push(Item { kind: Kind::Sep, l: x, t: icon_t + self.s(6.0), r: x + sep_w, b: icon_b - self.s(6.0) });
+        x += sep_w + self.s(12.0);
 
         let icons: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden).collect();
         let rows = if icons.len() > 6 { 2 } else { 1 };
-        let cols = icons.len().div_ceil(rows);
+        let cols = icons.len().div_ceil(rows).max(1);
         let cell = self.s(TRAY_CELL);
-        let tray_top = top + (self.s(DOCK_H) - cell * rows as f32) / 2.0;
+        let tray_top = ((self.s(BAR_H) - cell * rows as f32) / 2.0).round();
         let tray_x0 = x;
-        let mut rects = Vec::new();
         for (i, icon) in icons.iter().enumerate() {
-            let (c, r) = (i % cols.max(1), i / cols.max(1));
+            let (c, r) = (i % cols, i / cols);
             let l = tray_x0 + c as f32 * cell;
             let t = tray_top + r as f32 * cell;
             items.push(Item { kind: Kind::Tray(icon.key), l, t, r: l + cell, b: t + cell });
-            rects.push((
-                icon.key,
-                RECT {
-                    left: self.win.left + l as i32,
-                    top: self.win.top + t as i32,
-                    right: self.win.left + (l + cell) as i32,
-                    bottom: self.win.top + (t + cell) as i32,
-                },
-            ));
         }
-        x = tray_x0 + cols as f32 * cell;
         if !icons.is_empty() {
-            x += self.s(6.0);
+            x = tray_x0 + cols as f32 * cell + self.s(8.0);
         }
+        let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        let status_cell = self.s(STATUS_CELL);
         let mut push = |kind: Kind, w: f32, x: &mut f32| {
             items.push(Item { kind, l: *x, t: icon_t, r: *x + w, b: icon_b });
             *x += w;
         };
-        let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
-        push(Kind::Network, self.s(STATUS_CELL), &mut x);
+        push(Kind::Network, status_cell, &mut x);
         if snap.volume.is_some() {
-            push(Kind::Volume, self.s(STATUS_CELL), &mut x);
+            push(Kind::Volume, status_cell, &mut x);
         }
         if snap.battery.is_some() {
-            push(Kind::Battery, self.s(STATUS_CELL + 12.0), &mut x);
+            push(Kind::Battery, status_cell + self.s(12.0), &mut x);
         }
         x += self.s(4.0);
-        let clock_w = self.r.measure(&snap.date, 12.0 * s, false).max(self.r.measure(&snap.time, 14.0 * s, true)) + self.s(16.0);
-        push(Kind::Clock, clock_w.max(self.s(64.0)), &mut x);
+        let s = self.scale;
+        let tw = self.scene.g.layout(&snap.time, 13.5 * s, true, 0, 400.0).map(|l| l.w).unwrap_or(0.0);
+        let dw = self.scene.g.layout(&snap.date, 11.5 * s, false, 0, 400.0).map(|l| l.w).unwrap_or(0.0);
+        let clock_w = (tw.max(dw) + self.s(18.0)).max(self.s(64.0));
+        push(Kind::Clock, clock_w, &mut x);
 
         let total = x;
         let x0 = ((win_w - total) / 2.0).round();
+        let mut rects = Vec::new();
         for it in items.iter_mut() {
             it.l += x0;
             it.r += x0;
+            if let Kind::Tray(k) = it.kind {
+                rects.push((
+                    k,
+                    RECT {
+                        left: self.win.left + it.l as i32,
+                        top: self.win.top + it.t as i32,
+                        right: self.win.left + it.r as i32,
+                        bottom: self.win.top + it.b as i32,
+                    },
+                ));
+            }
         }
-        for (_, r) in rects.iter_mut() {
-            r.left += x0 as i32;
-            r.right += x0 as i32;
-        }
-        self.dock_l = x0 - self.s(PAD);
-        self.dock_r = x0 + total + self.s(PAD);
+        self.bar_l = x0 - self.s(SIDE);
+        self.bar_r = x0 + total + self.s(SIDE);
         self.items = items;
         tray::set_rects(rects);
     }
 
-    fn ensure_icon(&mut self, i: usize) -> String {
-        let a = &self.apps[i];
-        let key = format!("app:{}", a.id);
-        if !self.r.has_bitmap(&key) {
-            let px = self.s(ICON) as i32;
-            let mut ok = false;
-            for src in a.icon_source.clone() {
-                if self.r.load_shell_icon(&key, &src, px) {
-                    ok = true;
-                    break;
-                }
-            }
-            if !ok {
-                let icon = a.windows.first().and_then(|w| window_icon(w.hwnd));
-                if let Some(ic) = icon {
-                    ok = self.r.load_hicon(&key, ic);
-                }
-            }
-            if !ok {
-                self.r.mark_missing(&key);
-            }
+    fn indicator(&self, a: &App) -> Indicator {
+        if a.windows.is_empty() {
+            Indicator::None
+        } else if a.windows.iter().any(|w| self.flashing.contains(&(w.hwnd.0 as isize))) {
+            Indicator::Attention
+        } else if a.windows.iter().any(|w| w.hung) {
+            Indicator::Hung
+        } else if a.windows.iter().any(|w| w.hwnd == self.foreground) {
+            Indicator::Active
+        } else if a.windows.iter().all(|w| w.other_desktop) {
+            Indicator::Elsewhere
+        } else {
+            Indicator::Running
         }
-        key
     }
 
+    /// Describes the current model to the scene, which animates whatever changed.
     fn redraw(&mut self) {
         if self.fullscreen {
             return;
         }
-        let s = self.scale;
-        let win_h = self.win_h() as f32;
-        let bottom = win_h - self.s(MARGIN);
-        let top = bottom - self.s(DOCK_H);
         let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
-        let fg_app = self.apps.iter().position(|a| a.windows.iter().any(|w| w.hwnd == self.foreground));
         let tray_icons = tray::icons();
-
-        // Pre-load bitmaps (needs &mut self) before drawing.
-        for i in 0..self.apps.len() {
-            self.ensure_icon(i);
-        }
-        for ic in &tray_icons {
-            let key = format!("tray:{:?}:{}", ic.key, ic.serial);
-            if !self.r.has_bitmap(&key) {
-                self.r.forget_bitmaps_with_prefix(&format!("tray:{:?}:", ic.key));
-                match ic.hicon {
-                    Some(h) => {
-                        self.r.load_hicon(&key, h);
-                    }
-                    None => self.r.mark_missing(&key),
-                }
-            }
-        }
-
-        self.r.begin();
-        let r = &mut self.r;
-        r.fill_round(rf(self.dock_l, top, self.dock_r, bottom), 16.0 * s, Color(0.11, 0.11, 0.13, 0.78));
-        r.stroke_round(rf(self.dock_l + 0.5, top + 0.5, self.dock_r - 0.5, bottom - 0.5), 16.0 * s, Color(1.0, 1.0, 1.0, 0.14), 1.0);
-
-        for (idx, it) in self.items.iter().enumerate() {
-            let hovered = self.hover == Some(idx);
-            let (l, t, rr, b) = (it.l, it.t, it.r, it.b);
-            let cx = (l + rr) / 2.0;
-            match &it.kind {
-                Kind::Start => {
-                    if hovered {
-                        r.fill_round(rf(l, t, rr, b), 10.0 * s, Color(1.0, 1.0, 1.0, 0.12));
-                    }
-                    let q = 10.0 * s;
-                    let g = 1.5 * s;
-                    let cy = (t + b) / 2.0;
-                    let c = Color(0.38, 0.69, 1.0, 1.0);
-                    r.fill_rect(rf(cx - q - g / 2.0, cy - q - g / 2.0, cx - g / 2.0, cy - g / 2.0), c);
-                    r.fill_rect(rf(cx + g / 2.0, cy - q - g / 2.0, cx + q + g / 2.0, cy - g / 2.0), c);
-                    r.fill_rect(rf(cx - q - g / 2.0, cy + g / 2.0, cx - g / 2.0, cy + q + g / 2.0), c);
-                    r.fill_rect(rf(cx + g / 2.0, cy + g / 2.0, cx + q + g / 2.0, cy + q + g / 2.0), c);
-                }
+        let mut specs = Vec::with_capacity(self.items.len());
+        for it in &self.items {
+            let w = (it.r - it.l).round();
+            let (id, content, key, magnify, indicator) = match &it.kind {
+                // Start never scales or moves on hover; it gets the highlight pill instead.
+                Kind::Start => ("start".to_string(), Content::Start, format!("start:{w}"), false, Indicator::None),
                 Kind::App(i) => {
                     let a = &self.apps[*i];
-                    let grow = if hovered { 6.0 * s } else { 0.0 };
-                    let dest = rf(l - grow / 2.0, t - grow, rr + grow / 2.0, b);
-                    let key = format!("app:{}", a.id);
-                    match r.bitmap(&key) {
-                        Some(bmp) => r.draw_bitmap(&bmp, dest, 1.0),
-                        None => {
-                            r.fill_round(dest, 10.0 * s, Color(0.3, 0.33, 0.4, 1.0));
-                            let letter: String = a.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                            r.text(&letter, dest, 22.0 * s, true, 0, Color(1.0, 1.0, 1.0, 1.0));
-                        }
-                    }
-                    if !a.windows.is_empty() {
-                        let attention = a.windows.iter().any(|w| self.flashing.contains(&(w.hwnd.0 as isize)));
-                        let only_other_desktop = a.windows.iter().all(|w| w.other_desktop);
-                        let active = fg_app == Some(*i);
-                        let dy = bottom - 5.0 * s;
-                        let c = if attention {
-                            Color(1.0, 0.6, 0.1, 1.0)
-                        } else if only_other_desktop {
-                            Color(1.0, 1.0, 1.0, 0.35)
-                        } else {
-                            Color(1.0, 1.0, 1.0, if active { 1.0 } else { 0.7 })
-                        };
-                        if active {
-                            r.fill_round(rf(cx - 7.0 * s, dy - 1.5 * s, cx + 7.0 * s, dy + 1.5 * s), 1.5 * s, c);
-                        } else {
-                            r.fill_circle(cx, dy, 2.0 * s, c);
-                        }
-                        if a.windows.iter().any(|w| w.hung) {
-                            r.fill_circle(rr - 4.0 * s, t + 4.0 * s, 4.0 * s, Color(0.9, 0.2, 0.2, 1.0));
-                        }
-                    }
+                    let letter = a.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                    let hicon = if a.icon_source.is_empty() { a.windows.first().and_then(|w| window_icon(w.hwnd)) } else { None };
+                    (
+                        format!("app:{}", a.id),
+                        Content::App { sources: a.icon_source.clone(), hicon, letter },
+                        format!("app:{}:{w}", a.id),
+                        true,
+                        self.indicator(a),
+                    )
                 }
-                Kind::Sep => r.fill_rect(rf(l, t, rr, b), Color(1.0, 1.0, 1.0, 0.22)),
+                Kind::Sep => ("sep".to_string(), Content::Sep, "sep".to_string(), false, Indicator::None),
                 Kind::Tray(k) => {
-                    if hovered {
-                        r.fill_round(rf(l + 1.0, t + 1.0, rr - 1.0, b - 1.0), 6.0 * s, Color(1.0, 1.0, 1.0, 0.14));
-                    }
-                    if let Some(ic) = tray_icons.iter().find(|i| i.key == *k) {
-                        let key = format!("tray:{:?}:{}", ic.key, ic.serial);
-                        let sz = TRAY_ICON * s;
-                        let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
-                        if let Some(bmp) = r.bitmap(&key) {
-                            r.draw_bitmap(&bmp, rf(cx - sz / 2.0, cy - sz / 2.0, cx + sz / 2.0, cy + sz / 2.0), 1.0);
-                        }
-                    }
+                    let ic = tray_icons.iter().find(|i| i.key == *k);
+                    (
+                        format!("tray:{k:?}"),
+                        Content::Tray { hicon: ic.and_then(|i| i.hicon).map(|h| h.0 as isize) },
+                        format!("tray:{k:?}:{}", ic.map(|i| i.serial).unwrap_or(0)),
+                        false,
+                        Indicator::None,
+                    )
                 }
-                Kind::Volume | Kind::Network | Kind::Battery => {
-                    if hovered {
-                        r.fill_round(rf(l, t + 8.0 * s, rr, b - 8.0 * s), 6.0 * s, Color(1.0, 1.0, 1.0, 0.12));
-                    }
-                    let (glyph, alpha) = match it.kind {
-                        Kind::Volume => match snap.volume {
-                            Some((_, true)) => ("\u{E74F}", 1.0),
-                            Some((v, _)) if v == 0 => ("\u{E992}", 1.0),
-                            Some((v, _)) if v < 34 => ("\u{E993}", 1.0),
-                            Some((v, _)) if v < 67 => ("\u{E994}", 1.0),
-                            _ => ("\u{E995}", 1.0),
-                        },
-                        Kind::Network => match snap.net {
-                            Net::Wifi => ("\u{E701}", 1.0),
-                            Net::Ethernet => ("\u{E839}", 1.0),
-                            Net::NoInternet => ("\u{E839}", 0.45),
-                            Net::Offline => ("\u{E839}", 0.25),
-                        },
-                        _ => ("\u{E83F}", 1.0),
+                Kind::Volume => {
+                    let g = match snap.volume {
+                        Some((_, true)) => "\u{E74F}",
+                        Some((0, _)) => "\u{E992}",
+                        Some((v, _)) if v < 34 => "\u{E993}",
+                        Some((v, _)) if v < 67 => "\u{E994}",
+                        _ => "\u{E995}",
                     };
-                    if let (Kind::Battery, Some((pct, _))) = (&it.kind, snap.battery) {
-                        r.text(&format!("{pct}%"), rf(l, t, rr, b), 12.0 * s, false, 0, Color(1.0, 1.0, 1.0, 0.95));
-                    } else {
-                        r.text(glyph, rf(l, t, rr, b), 16.0 * s, false, 1, Color(1.0, 1.0, 1.0, 0.95 * alpha));
-                    }
+                    ("vol".to_string(), Content::Glyph { glyph: g.into(), alpha: 1.0 }, format!("glyph:{g}:1"), false, Indicator::None)
                 }
-                Kind::Clock => {
-                    if hovered {
-                        r.fill_round(rf(l, t + 4.0 * s, rr, b - 4.0 * s), 6.0 * s, Color(1.0, 1.0, 1.0, 0.12));
-                    }
-                    let mid = (t + b) / 2.0;
-                    r.text(&snap.time, rf(l, mid - 20.0 * s, rr, mid), 14.0 * s, true, 0, Color(1.0, 1.0, 1.0, 1.0));
-                    r.text(&snap.date, rf(l, mid, rr, mid + 18.0 * s), 12.0 * s, false, 0, Color(1.0, 1.0, 1.0, 0.75));
+                Kind::Network => {
+                    let (g, a) = match snap.net {
+                        Net::Wifi => ("\u{E701}", 1.0),
+                        Net::Ethernet => ("\u{E839}", 1.0),
+                        Net::NoInternet => ("\u{E839}", 0.45),
+                        Net::Offline => ("\u{E839}", 0.25),
+                    };
+                    ("net".to_string(), Content::Glyph { glyph: g.into(), alpha: a }, format!("glyph:{g}:{a}"), false, Indicator::None)
                 }
-            }
+                Kind::Battery => {
+                    let t = snap.battery.map(|(p, _)| format!("{p}%")).unwrap_or_default();
+                    ("bat".to_string(), Content::Text { text: t.clone() }, format!("text:{t}"), false, Indicator::None)
+                }
+                Kind::Clock => (
+                    "clock".to_string(),
+                    Content::Clock { time: snap.time.clone(), date: snap.date.clone() },
+                    format!("clock:{}|{}", snap.time, snap.date),
+                    false,
+                    Indicator::None,
+                ),
+            };
+            specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator });
         }
+        self.scene.sync((self.bar_l, 0.0, self.bar_r, self.s(BAR_H)), &specs);
+        let hover = self.hover;
+        self.update_hover(hover);
+    }
 
-        // Hover label, macOS style, above the item.
-        if let Some(idx) = self.hover {
-            if let Some(it) = self.items.get(idx) {
-                let label = match &it.kind {
-                    Kind::Start => "Start".to_string(),
-                    Kind::App(i) => {
-                        let a = &self.apps[*i];
-                        match a.windows.len() {
-                            0 | 1 => a.name.clone(),
-                            n => format!("{} ({n} windows)", a.name),
-                        }
-                    }
-                    Kind::Tray(k) => tray_icons.iter().find(|i| i.key == *k).map(|i| i.tip.replace(['\r', '\n'], " ")).unwrap_or_default(),
-                    Kind::Volume => match snap.volume {
-                        Some((v, m)) => format!("Volume {v}%{}  (scroll to change)", if m { ", muted" } else { "" }),
-                        None => String::new(),
-                    },
-                    Kind::Network => match snap.net {
-                        Net::Wifi => "Wi-Fi: connected".into(),
-                        Net::Ethernet => "Ethernet: connected".into(),
-                        Net::NoInternet => "Connected, no internet".into(),
-                        Net::Offline => "Not connected".into(),
-                    },
-                    Kind::Battery => snap.battery.map(|(p, c)| format!("Battery {p}%{}", if c { ", plugged in" } else { "" })).unwrap_or_default(),
-                    Kind::Clock => snap.long_date.clone(),
-                    Kind::Sep => String::new(),
-                };
-                if !label.is_empty() {
-                    let fs = 12.5 * s;
-                    let tw = r.measure(&label, fs, false).min(520.0 * s);
-                    let cx = (it.l + it.r) / 2.0;
-                    let w = tw + 20.0 * s;
-                    let h = 26.0 * s;
-                    let win_w = (self.win.right - self.win.left) as f32;
-                    let l = (cx - w / 2.0).clamp(4.0, win_w - w - 4.0);
-                    let b = top - 8.0 * s;
-                    r.fill_round(rf(l, b - h, l + w, b), 7.0 * s, Color(0.12, 0.12, 0.14, 0.94));
-                    r.stroke_round(rf(l + 0.5, b - h + 0.5, l + w - 0.5, b - 0.5), 7.0 * s, Color(1.0, 1.0, 1.0, 0.12), 1.0);
-                    r.text(&label, rf(l + 10.0 * s, b - h, l + w - 10.0 * s, b), fs, false, 0, Color(1.0, 1.0, 1.0, 1.0));
+    fn label_for(&self, idx: usize) -> String {
+        let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        let Some(it) = self.items.get(idx) else { return String::new() };
+        match &it.kind {
+            Kind::Start => "Start".to_string(),
+            Kind::App(i) => {
+                let a = &self.apps[*i];
+                match a.windows.len() {
+                    0 | 1 => a.name.clone(),
+                    n => format!("{}  ·  {n} windows", a.name),
                 }
             }
+            Kind::Tray(k) => tray::icons().iter().find(|i| i.key == *k).map(|i| i.tip.replace(['\r', '\n'], "  ")).unwrap_or_default(),
+            Kind::Volume => match snap.volume {
+                Some((v, m)) => format!("Volume {v}%{}", if m { " (muted)" } else { "" }),
+                None => String::new(),
+            },
+            Kind::Network => match snap.net {
+                Net::Wifi => "Wi-Fi connected".into(),
+                Net::Ethernet => "Ethernet connected".into(),
+                Net::NoInternet => "Connected, no internet".into(),
+                Net::Offline => "Not connected".into(),
+            },
+            Kind::Battery => snap.battery.map(|(p, c)| format!("Battery {p}%{}", if c { ", plugged in" } else { "" })).unwrap_or_default(),
+            Kind::Clock => snap.long_date.clone(),
+            Kind::Sep => String::new(),
         }
-        self.r.present(self.hwnd, POINT { x: self.win.left, y: self.win.top });
+    }
+
+    /// Hover label, highlight pill and icon growth for the hovered item (or none).
+    fn update_hover(&mut self, idx: Option<usize>) {
+        let label = idx.map(|i| self.label_for(i));
+        // Just a touch of growth on the hovered app icon, nothing on its neighbours.
+        let hovered = idx.and_then(|i| self.items.get(i)).map(|it| it.kind.clone());
+        let mut scales: HashMap<String, f32> = HashMap::new();
+        if let Some(Kind::App(i)) = hovered {
+            scales.insert(format!("app:{}", self.apps[i].id), HOVER_SCALE);
+        }
+        self.scene.set_scales(&scales);
+        // Start never moves: it only brightens.
+        self.scene.set_bright("start", hovered == Some(Kind::Start));
+        let (cx, hl) = match idx.and_then(|i| self.items.get(i)) {
+            Some(it) => {
+                let hl = match it.kind {
+                    Kind::Tray(_) => Some((it.l + 1.0, it.t + 1.0, it.r - 1.0, it.b - 1.0)),
+                    Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
+                    _ => None,
+                };
+                ((it.l + it.r) / 2.0, hl)
+            }
+            None => (0.0, None),
+        };
+        self.scene.set_highlight(hl);
+        let band_w = (self.win.right - self.win.left) as f32;
+        let need = self.scene.set_label(label.as_deref(), cx, band_w);
+        unsafe {
+            if need && !self.overlay_visible {
+                let _ = KillTimer(Some(self.hwnd), TIMER_LABEL_HIDE);
+                let _ = ShowWindow(self.overlay, SW_SHOWNOACTIVATE);
+                self.overlay_visible = true;
+            } else if need {
+                let _ = KillTimer(Some(self.hwnd), TIMER_LABEL_HIDE);
+            } else if self.overlay_visible {
+                // The label is already gone; drop the window right after.
+                SetTimer(Some(self.hwnd), TIMER_LABEL_HIDE, 30, None);
+            }
+        }
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         let (x, y) = (x as f32, y as f32);
-        let win_h = self.win_h() as f32;
-        let bottom = win_h - self.s(MARGIN);
-        let top = bottom - self.s(DOCK_H);
-        if y < top || y > bottom || x < self.dock_l || x > self.dock_r {
+        // The whole window height counts, including the strip below the bar down to the
+        // screen edge: fling the cursor to the bottom, then slide sideways to pick.
+        let win_h = (self.win.bottom - self.win.top) as f32;
+        if y < 0.0 || y >= win_h || x < self.bar_l || x > self.bar_r {
             return None;
         }
-        self.items.iter().position(|it| {
-            let tall = !matches!(it.kind, Kind::Tray(_));
-            let (t, b) = if tall { (top, bottom) } else { (it.t, it.b) };
-            x >= it.l && x < it.r && y >= t && y < b && it.kind != Kind::Sep
+        let half_gap = self.s(GAP) / 2.0;
+        // Tray rows extend to the bar's edges too (above the top row, below the bottom one).
+        let (tray_t, tray_b) = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind, Kind::Tray(_)))
+            .fold((f32::MAX, f32::MIN), |(t, b), i| (t.min(i.t), b.max(i.b)));
+        let ty = if tray_t < tray_b { y.clamp(tray_t, tray_b - 0.5) } else { y };
+        self.items.iter().position(|it| match it.kind {
+            Kind::Tray(_) => x >= it.l && x < it.r && ty >= it.t && ty < it.b,
+            Kind::Sep => false,
+            // Start owns everything from the bar's left edge.
+            Kind::Start => x >= self.bar_l && x < it.r + half_gap,
+            // App icons own half the gap on each side, and the full bar height.
+            Kind::App(_) => x >= it.l - half_gap && x < it.r + half_gap,
+            _ => x >= it.l && x < it.r,
         })
     }
 
     fn screen_anchor(&self, idx: usize) -> POINT {
         let it = &self.items[idx];
-        let top = self.win_h() as f32 - self.s(MARGIN) - self.s(DOCK_H);
-        POINT { x: self.win.left + ((it.l + it.r) / 2.0) as i32, y: self.win.top + top as i32 - 4 }
+        POINT { x: self.win.left + ((it.l + it.r) / 2.0) as i32, y: self.win.top - 4 }
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) -> Action {
@@ -989,12 +974,15 @@ impl Dock {
             }
             self.tracking = true;
         }
+        let xf = x as f32;
+        let light = (xf >= self.bar_l && xf <= self.bar_r).then(|| (xf, self.s(PAD_TOP + ICON / 2.0)));
+        self.scene.set_light(light);
         let h = self.hit(x, y);
         if h == self.hover {
             return Action::None;
         }
         self.hover = h;
-        self.redraw();
+        self.update_hover(h);
         if let Some(Kind::Tray(k)) = h.map(|i| self.items[i].kind.clone()) {
             let mut pt = POINT::default();
             unsafe {
@@ -1003,6 +991,13 @@ impl Dock {
             return Action::Tray(k, TrayMouse::Move, pt);
         }
         Action::None
+    }
+
+    fn on_leave(&mut self) {
+        self.tracking = false;
+        self.scene.set_light(None);
+        self.hover = None;
+        self.update_hover(None);
     }
 
     fn on_click(&mut self, x: i32, y: i32, button: u32, wheel: i32) -> Action {
@@ -1018,8 +1013,7 @@ impl Dock {
         };
         let kind = self.items[idx].kind.clone();
         if let Kind::Tray(k) = &kind {
-            let it = &self.items[idx];
-            log!("dock: tray click at {x},{y} hit item {idx} {k:?} l={} t={} r={} b={}", it.l, it.t, it.r, it.b);
+            log!("dock: tray click at {x},{y} hit {k:?}");
         }
         let anchor = self.screen_anchor(idx);
         let mut cursor = POINT::default();
@@ -1152,18 +1146,9 @@ impl Dock {
             entry("Start menu", Cmd::Run(status::open_start_menu)),
             entry("Quick Settings  (Win+A)", Cmd::Run(status::open_quick_settings)),
             entry("Notifications and calendar  (Win+N)", Cmd::Run(status::open_notification_center)),
-            entry("Quick Settings via ms-actioncenter: URI", Cmd::Run(|| {
-                status::open_quick_settings_uri();
-            })),
-            entry("Notification center via ms-actioncenter: URI", Cmd::Run(|| {
-                status::open_notification_center_uri();
-            })),
             entry("Task Manager", Cmd::Launch("taskmgr.exe".into())),
             sep(),
-            entry(
-                if self.taskbar.is_some() { "Quit dock and restore the taskbar" } else { "Quit dock" },
-                Cmd::Quit,
-            ),
+            entry(if self.taskbar.is_some() { "Quit dock and restore the taskbar" } else { "Quit dock" }, Cmd::Quit),
         ]
     }
 
@@ -1188,8 +1173,7 @@ impl Dock {
     fn on_shell_hook(&mut self, code: usize, h: HWND) {
         match code {
             HSHELL_FLASH => {
-                if h != unsafe { GetForegroundWindow() } {
-                    self.flashing.insert(h.0 as isize);
+                if h != unsafe { GetForegroundWindow() } && self.flashing.insert(h.0 as isize) {
                     log!("dock: {:x} wants attention", h.0 as usize);
                     self.redraw();
                 }
@@ -1201,6 +1185,24 @@ impl Dock {
             HSHELL_REDRAW => mark_dirty(),
             _ => mark_dirty(),
         }
+    }
+}
+
+fn window_icon(hwnd: HWND) -> Option<isize> {
+    unsafe {
+        let mut r = 0usize;
+        SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 100, Some(&mut r));
+        if r == 0 {
+            r = GetClassLongPtrW(hwnd, GCLP_HICON);
+        }
+        if r == 0 { None } else { Some(r as isize) }
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
 
@@ -1240,7 +1242,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             d.layout();
                         }
                         d.refresh_windows(pruned);
+                        d.scene.gc();
                     });
+                }
+                TIMER_REBROADCAST => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_REBROADCAST);
+                    }
+                    tray::reassert_topmost();
+                    tray::broadcast_taskbar_created();
                 }
                 TIMER_RELAYOUT => {
                     if with_dock(|d| {
@@ -1254,6 +1264,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
+                TIMER_LABEL_HIDE => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_LABEL_HIDE);
+                    }
+                    with_dock(|d| {
+                        if !d.scene.label_shown && d.overlay_visible {
+                            unsafe {
+                                let _ = ShowWindow(d.overlay, SW_HIDE);
+                            }
+                            d.overlay_visible = false;
+                        }
+                    });
+                }
                 TIMER_INPUT_RETRY => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_INPUT_RETRY);
@@ -1262,13 +1285,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     for (m, w, l) in queued {
                         unsafe { wndproc(hwnd, m, w, l) };
                     }
-                }
-                TIMER_REBROADCAST => {
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_REBROADCAST);
-                    }
-                    tray::reassert_topmost();
-                    tray::broadcast_taskbar_created();
                 }
                 _ => {}
             }
@@ -1303,6 +1319,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             log!("dock: fullscreen app {}", if full { "opened, hiding" } else { "closed, showing" });
                             unsafe {
                                 let _ = ShowWindow(hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                                if full {
+                                    let _ = ShowWindow(d.overlay, SW_HIDE);
+                                    d.overlay_visible = false;
+                                }
                             }
                             if !full {
                                 d.place_window();
@@ -1317,16 +1337,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => with_dock(|d| d.on_mouse_move(get_x_lparam(lp.0), get_y_lparam(lp.0))).unwrap_or(Action::None),
         WM_MOUSELEAVE => {
-            with_dock(|d| {
-                d.tracking = false;
-                if d.hover.is_some() {
-                    d.hover = None;
-                    d.redraw();
-                }
-            });
+            with_dock(|d| d.on_leave());
             return LRESULT(0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_LBUTTONDBLCLK => {
+            // The dock never takes activation, so an open menu doesn't notice clicks here.
+            if menu::is_open() {
+                menu::close();
+                return LRESULT(0);
+            }
             match with_dock(|d| d.on_click(get_x_lparam(lp.0), get_y_lparam(lp.0), msg, 0)) {
                 Some(a) => a,
                 None => return defer_input(hwnd, msg, wp, lp),
@@ -1350,7 +1369,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dpi = loword(wp.0) as f32;
             with_dock(|d| {
                 d.scale = dpi / 96.0;
-                d.r.forget_bitmaps_with_prefix("app:");
+                let band = (LABEL_BAND * d.scale).round();
+                d.scene.set_scale(d.scale, band);
                 d.set_appbar_pos();
                 d.layout();
                 d.redraw();

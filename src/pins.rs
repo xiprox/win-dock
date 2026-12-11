@@ -43,6 +43,13 @@ impl Pin {
             }
         }
         let Some(exe) = &w.exe else { return false };
+        // The File Explorer pin is a shell link with only an AUMID, while its windows run
+        // in explorer.exe and usually carry no window AUMID.
+        if self.aumid.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("Microsoft.Windows.Explorer"))
+            && file_name(exe).eq_ignore_ascii_case("explorer.exe")
+        {
+            return true;
+        }
         let Some(t) = &self.target else { return false };
         let (t, exe) = (normalize(t), normalize(exe));
         if t == exe {

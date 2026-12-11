@@ -8,10 +8,24 @@ description = "Prototype: a macOS-style dock that replaces the Windows 11 taskba
 [dependencies]
 windows-core = "0.61"
 windows-numerics = "0.2"
+windows-future = "0.2"
 
 [dependencies.windows]
 version = "0.61"
 features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

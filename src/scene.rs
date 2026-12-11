@@ -1,0 +1,599 @@
+//! The dock's visual tree. dock.rs describes what should be on screen as a list of
+//! `ItemSpec`s; `Scene::sync` diffs that against the live visuals and animates the
+//! differences. Every animation runs in the system compositor, so it stays smooth even
+//! while our thread is busy talking to explorer.
+//!
+//! Hover feedback is deliberately crisp: the hovered icon grows quickly (its direct
+//! neighbours only a touch), and highlights and labels snap to the hovered item. A
+//! continuous cursor-following fisheye was tried first and felt imprecise, like lag.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::core::{Result, h};
+use windows_numerics::{Vector2, Vector3};
+
+use crate::gfx::{Gfx, Rgba, Surface, rect, ts};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Indicator {
+    None,
+    Running,
+    Active,
+    Attention,
+    Elsewhere,
+    Hung,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Content {
+    Start,
+    App { sources: Vec<String>, hicon: Option<isize>, letter: String },
+    Tray { hicon: Option<isize> },
+    Glyph { glyph: String, alpha: f32 },
+    Text { text: String },
+    Clock { time: String, date: String },
+    Sep,
+}
+
+pub struct ItemSpec {
+    /// Stable identity across layouts (the same app keeps its visual and glides).
+    pub id: String,
+    pub l: f32,
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+    pub content: Content,
+    /// Changes whenever the pixels must be redrawn (icon changed, new time, new size).
+    pub key: String,
+    pub magnify: bool,
+    pub indicator: Indicator,
+}
+
+struct ItemVis {
+    slot: ContainerVisual,
+    sprite: SpriteVisual,
+    dot: SpriteVisual,
+    dot_geom: CompositionRoundedRectangleGeometry,
+    key: String,
+    size: (f32, f32),
+    magnify: bool,
+    scale_target: f32,
+    indicator: Indicator,
+}
+
+pub struct Scene {
+    pub g: Gfx,
+    scale: f32,
+    _target: DesktopWindowTarget,
+    backdrop: SpriteVisual,
+    tint: ShapeVisual,
+    glow: SpriteVisual,
+    glow_brush: CompositionRadialGradientBrush,
+    rim: ShapeVisual,
+    rim_brush: CompositionRadialGradientBrush,
+    light_on: bool,
+    items_root: ContainerVisual,
+    bar_geom: CompositionRoundedRectangleGeometry,
+    bar_known: bool,
+    highlight: SpriteVisual,
+    implicit: ImplicitAnimationCollection,
+    items: HashMap<String, ItemVis>,
+    surfaces: HashMap<String, Option<Surface>>,
+    dying: Vec<(ContainerVisual, Instant)>,
+    _ov_target: DesktopWindowTarget,
+    label: SpriteVisual,
+    label_text: String,
+    pub label_shown: bool,
+    band_h: f32,
+}
+
+fn enable_backdrop(hwnd: HWND) {
+    unsafe {
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        let corner = DWMWCP_DONOTROUND.0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+    }
+}
+
+impl Scene {
+    pub fn new(hwnd: HWND, overlay: HWND, scale: f32, band_h: f32) -> Result<Self> {
+        let g = Gfx::new()?;
+        let c = g.c.clone();
+        enable_backdrop(hwnd);
+        enable_backdrop(overlay);
+        let (target, root) = g.target(hwnd)?;
+
+        // The bar: the blurred desktop behind the window, clipped to a rounded rectangle,
+        // with a translucent tint and a hairline border on top.
+        let bar_geom = c.CreateRoundedRectangleGeometry()?;
+        bar_geom.SetCornerRadius(Vector2 { X: 18.0 * scale, Y: 18.0 * scale })?;
+        let backdrop = c.CreateSpriteVisual()?;
+        backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+        backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&bar_geom)?)?;
+        let tint = c.CreateShapeVisual()?;
+        let shape = c.CreateSpriteShapeWithGeometry(&bar_geom)?;
+        shape.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.09, 0.09, 0.11, 0.58).ui())?)?;
+        shape.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.16).ui())?)?;
+        shape.SetStrokeThickness(1.0)?;
+        tint.Shapes()?.Append(&shape)?;
+
+        // Light: a soft glow that follows the cursor inside the bar, and the bar's edge
+        // catching that light (a radial gradient on the border stroke). Both track the
+        // cursor directly; only their appearance fades.
+        let radial = |radius: Vector2, stops: &[(f32, Rgba)]| -> Result<CompositionRadialGradientBrush> {
+            let b = c.CreateRadialGradientBrush()?;
+            b.SetMappingMode(CompositionMappingMode::Absolute)?;
+            b.SetEllipseRadius(radius)?;
+            let cs = b.ColorStops()?;
+            for (o, col) in stops {
+                cs.Append(&c.CreateColorGradientStopWithOffsetAndColor(*o, col.ui())?)?;
+            }
+            Ok(b)
+        };
+        let glow_brush = radial(
+            Vector2 { X: 95.0 * scale, Y: 75.0 * scale },
+            &[(0.0, Rgba(1.0, 1.0, 1.0, 0.15)), (0.45, Rgba(1.0, 1.0, 1.0, 0.06)), (1.0, Rgba(1.0, 1.0, 1.0, 0.0))],
+        )?;
+        let glow = c.CreateSpriteVisual()?;
+        glow.SetBrush(&glow_brush)?;
+        glow.SetClip(&c.CreateGeometricClipWithGeometry(&bar_geom)?)?;
+        glow.SetOpacity(0.0)?;
+        let rim_brush = radial(
+            Vector2 { X: 170.0 * scale, Y: 120.0 * scale },
+            &[(0.0, Rgba(1.0, 1.0, 1.0, 0.6)), (0.5, Rgba(1.0, 1.0, 1.0, 0.18)), (1.0, Rgba(1.0, 1.0, 1.0, 0.0))],
+        )?;
+        let rim = c.CreateShapeVisual()?;
+        let rim_shape = c.CreateSpriteShapeWithGeometry(&bar_geom)?;
+        rim_shape.SetStrokeBrush(&rim_brush)?;
+        rim_shape.SetStrokeThickness(1.0)?;
+        rim.Shapes()?.Append(&rim_shape)?;
+        rim.SetOpacity(0.0)?;
+
+        // One pill that snaps to the hovered tray/status item.
+        let highlight = c.CreateSpriteVisual()?;
+        highlight.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.13).ui())?)?;
+        highlight.SetOpacity(0.0)?;
+        let hl_geom = c.CreateRoundedRectangleGeometry()?;
+        hl_geom.SetCornerRadius(Vector2 { X: 7.0 * scale, Y: 7.0 * scale })?;
+        let follow = c.CreateExpressionAnimationWithExpression(h!("v.Size"))?;
+        follow.SetReferenceParameter(h!("v"), &highlight)?;
+        hl_geom.StartAnimation(h!("Size"), &follow)?;
+        highlight.SetClip(&c.CreateGeometricClipWithGeometry(&hl_geom)?)?;
+
+        let items_root = c.CreateContainerVisual()?;
+        let kids = root.Children()?;
+        kids.InsertAtTop(&backdrop)?;
+        kids.InsertAtTop(&tint)?;
+        kids.InsertAtTop(&glow)?;
+        kids.InsertAtTop(&rim)?;
+        kids.InsertAtTop(&highlight)?;
+        kids.InsertAtTop(&items_root)?;
+
+        // Any Offset change on an item slot glides instead of jumping.
+        let implicit = c.CreateImplicitAnimationCollection()?;
+        let glide = c.CreateVector3KeyFrameAnimation()?;
+        glide.InsertExpressionKeyFrameWithEasingFunction(1.0, h!("this.FinalValue"), &g.ease)?;
+        glide.SetDuration(ts(260.0))?;
+        glide.SetTarget(h!("Offset"))?;
+        implicit.Insert(h!("Offset"), &glide)?;
+
+        let (ov_target, ov_root) = g.target(overlay)?;
+        let label = c.CreateSpriteVisual()?;
+        label.SetOpacity(0.0)?;
+        ov_root.Children()?.InsertAtTop(&label)?;
+
+        Ok(Scene {
+            g,
+            scale,
+            _target: target,
+            backdrop,
+            tint,
+            glow,
+            glow_brush,
+            rim,
+            rim_brush,
+            light_on: false,
+            items_root,
+            bar_geom,
+            bar_known: false,
+            highlight,
+            implicit,
+            items: HashMap::new(),
+            surfaces: HashMap::new(),
+            dying: Vec::new(),
+            _ov_target: ov_target,
+            label,
+            label_text: String::new(),
+            label_shown: false,
+            band_h,
+        })
+    }
+
+    pub fn resize(&mut self, w: f32, h: f32) {
+        let size = Vector2 { X: w, Y: h };
+        let _ = self.backdrop.SetSize(size);
+        let _ = self.tint.SetSize(size);
+        let _ = self.glow.SetSize(size);
+        let _ = self.rim.SetSize(size);
+    }
+
+    /// Moves the light to the cursor (None: fade it out).
+    pub fn set_light(&mut self, at: Option<(f32, f32)>) {
+        let _ = (|| -> Result<()> {
+            match at {
+                Some((x, y)) => {
+                    let p = Vector2 { X: x, Y: y };
+                    self.glow_brush.SetEllipseCenter(p)?;
+                    self.rim_brush.SetEllipseCenter(p)?;
+                    if !self.light_on {
+                        self.light_on = true;
+                        self.glow.StartAnimation(h!("Opacity"), &self.scalar(1.0, 140.0)?)?;
+                        self.rim.StartAnimation(h!("Opacity"), &self.scalar(1.0, 140.0)?)?;
+                    }
+                }
+                None => {
+                    if self.light_on {
+                        self.light_on = false;
+                        self.glow.StartAnimation(h!("Opacity"), &self.scalar(0.0, 260.0)?)?;
+                        self.rim.StartAnimation(h!("Opacity"), &self.scalar(0.0, 260.0)?)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+    }
+
+    pub fn set_scale(&mut self, scale: f32, band_h: f32) {
+        self.scale = scale;
+        self.band_h = band_h;
+        self.surfaces.clear();
+        for iv in self.items.values_mut() {
+            iv.key.clear();
+        }
+        self.label_text.clear();
+        let _ = self.bar_geom.SetCornerRadius(Vector2 { X: 18.0 * scale, Y: 18.0 * scale });
+    }
+
+    fn scalar(&self, to: f32, ms: f32) -> Result<ScalarKeyFrameAnimation> {
+        let a = self.g.c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
+        a.SetDuration(ts(ms))?;
+        Ok(a)
+    }
+
+    fn vec2(&self, to: Vector2, ms: f32) -> Result<Vector2KeyFrameAnimation> {
+        let a = self.g.c.CreateVector2KeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
+        a.SetDuration(ts(ms))?;
+        Ok(a)
+    }
+
+    /// Brings the visual tree in line with `specs`. `bar` is the bar's rectangle.
+    pub fn sync(&mut self, bar: (f32, f32, f32, f32), specs: &[ItemSpec]) {
+        if let Err(e) = self.try_sync(bar, specs) {
+            crate::log!("scene: sync failed: {e}");
+        }
+    }
+
+    fn try_sync(&mut self, bar: (f32, f32, f32, f32), specs: &[ItemSpec]) -> Result<()> {
+        let c = self.g.c.clone();
+        let off = Vector2 { X: bar.0, Y: bar.1 };
+        let size = Vector2 { X: bar.2 - bar.0, Y: bar.3 - bar.1 };
+        if !self.bar_known {
+            self.bar_geom.SetOffset(off)?;
+            self.bar_geom.SetSize(size)?;
+            self.bar_known = true;
+        } else {
+            self.bar_geom.StartAnimation(h!("Offset"), &self.vec2(off, 260.0)?)?;
+            self.bar_geom.StartAnimation(h!("Size"), &self.vec2(size, 260.0)?)?;
+        }
+
+        let mut seen = HashSet::new();
+        for spec in specs {
+            seen.insert(spec.id.clone());
+            let (w, hgt) = (spec.r - spec.l, spec.b - spec.t);
+            if !self.items.contains_key(&spec.id) {
+                let slot = c.CreateContainerVisual()?;
+                slot.SetOffset(Vector3 { X: spec.l, Y: spec.t, Z: 0.0 })?;
+                slot.SetOpacity(0.0)?;
+                let sprite = c.CreateSpriteVisual()?;
+                let dot = c.CreateSpriteVisual()?;
+                let dot_geom = c.CreateRoundedRectangleGeometry()?;
+                dot.SetClip(&c.CreateGeometricClipWithGeometry(&dot_geom)?)?;
+                dot.SetOpacity(0.0)?;
+                slot.Children()?.InsertAtTop(&sprite)?;
+                slot.Children()?.InsertAtTop(&dot)?;
+                self.items_root.Children()?.InsertAtTop(&slot)?;
+                // Placed first, then made "glidey", so it doesn't fly in from the corner.
+                slot.SetImplicitAnimations(&self.implicit)?;
+                slot.StartAnimation(h!("Opacity"), &self.scalar(1.0, 220.0)?)?;
+                self.items.insert(
+                    spec.id.clone(),
+                    ItemVis {
+                        slot,
+                        sprite,
+                        dot,
+                        dot_geom,
+                        key: String::new(),
+                        size: (0.0, 0.0),
+                        magnify: false,
+                        scale_target: 1.0,
+                        indicator: Indicator::None,
+                    },
+                );
+            }
+            self.items[&spec.id].slot.SetOffset(Vector3 { X: spec.l, Y: spec.t, Z: 0.0 })?;
+
+            let needs_content = {
+                let iv = &self.items[&spec.id];
+                iv.key != spec.key || iv.size != (w, hgt)
+            };
+            if needs_content {
+                self.apply_content(spec, w, hgt)?;
+            }
+
+            let iv = self.items.get_mut(&spec.id).unwrap();
+            let size_changed = iv.size != (w, hgt);
+            iv.key = spec.key.clone();
+            iv.size = (w, hgt);
+            if spec.magnify && (!iv.magnify || size_changed) {
+                // Grow from the bottom centre, so a hovered icon rises out of its slot.
+                iv.sprite.SetCenterPoint(Vector3 { X: w / 2.0, Y: hgt, Z: 0.0 })?;
+            } else if !spec.magnify && iv.magnify {
+                iv.sprite.StopAnimation(h!("Scale"))?;
+                iv.sprite.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+                iv.scale_target = 1.0;
+            }
+            iv.magnify = spec.magnify;
+
+            if iv.indicator != spec.indicator || size_changed {
+                let s = self.scale;
+                let (dw, dh, color, alpha) = match spec.indicator {
+                    Indicator::None => (4.0 * s, 4.0 * s, Rgba(1.0, 1.0, 1.0, 1.0), 0.0),
+                    Indicator::Running => (4.0 * s, 4.0 * s, Rgba(1.0, 1.0, 1.0, 1.0), 0.7),
+                    Indicator::Active => (14.0 * s, 3.0 * s, Rgba(1.0, 1.0, 1.0, 1.0), 1.0),
+                    Indicator::Attention => (6.0 * s, 6.0 * s, Rgba(1.0, 0.62, 0.12, 1.0), 1.0),
+                    Indicator::Elsewhere => (4.0 * s, 4.0 * s, Rgba(1.0, 1.0, 1.0, 1.0), 0.3),
+                    Indicator::Hung => (6.0 * s, 6.0 * s, Rgba(0.95, 0.25, 0.25, 1.0), 1.0),
+                };
+                let dsize = Vector2 { X: dw.round(), Y: dh.round() };
+                iv.dot.SetBrush(&c.CreateColorBrushWithColor(color.ui())?)?;
+                iv.dot.SetSize(dsize)?;
+                iv.dot_geom.SetSize(dsize)?;
+                iv.dot_geom.SetCornerRadius(Vector2 { X: dsize.Y / 2.0, Y: dsize.Y / 2.0 })?;
+                iv.dot.SetOffset(Vector3 { X: ((w - dsize.X) / 2.0).round(), Y: hgt + (5.0 * s).round(), Z: 0.0 })?;
+                let a = self.g.c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, alpha, &self.g.ease)?;
+                a.SetDuration(ts(200.0))?;
+                iv.dot.StartAnimation(h!("Opacity"), &a)?;
+                iv.indicator = spec.indicator;
+            }
+        }
+
+        // Gone: fade out, then drop from the tree (see gc).
+        let gone: Vec<String> = self.items.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+        for id in gone {
+            if let Some(iv) = self.items.remove(&id) {
+                iv.slot.StartAnimation(h!("Opacity"), &self.scalar(0.0, 160.0)?)?;
+                self.dying.push((iv.slot, Instant::now()));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_content(&mut self, spec: &ItemSpec, w: f32, hgt: f32) -> Result<()> {
+        let c = self.g.c.clone();
+        let sprite = self.items[&spec.id].sprite.clone();
+        if spec.content == Content::Sep {
+            sprite.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.2).ui())?)?;
+            sprite.SetSize(Vector2 { X: w, Y: hgt })?;
+            sprite.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+            return Ok(());
+        }
+        let surface = self.content_surface(spec, w);
+        if let Some(s) = surface {
+            sprite.SetBrush(&s.brush)?;
+            let (sw, sh) = match spec.content {
+                // Icons fill their box (the surface is oversampled for magnification).
+                Content::Start | Content::App { .. } => (w, hgt),
+                Content::Tray { .. } => {
+                    let t = (18.0 * self.scale).round();
+                    (t, t)
+                }
+                _ => (s.w, s.h),
+            };
+            sprite.SetSize(Vector2 { X: sw, Y: sh })?;
+            sprite.SetOffset(Vector3 { X: ((w - sw) / 2.0).round(), Y: ((hgt - sh) / 2.0).round(), Z: 0.0 })?;
+        }
+        Ok(())
+    }
+
+    fn content_surface(&mut self, spec: &ItemSpec, w: f32) -> Option<Surface> {
+        if let Some(s) = self.surfaces.get(&spec.key) {
+            return s.clone();
+        }
+        let s = self.scale;
+        let white = Rgba(1.0, 1.0, 1.0, 0.95);
+        let surface = match &spec.content {
+            Content::Start => {
+                // Four squares at exact pixel size (the item box is the logo itself), so
+                // the edges are crisp and the spacing dock.rs computed holds exactly.
+                let (sq, gap) = crate::dock::start_logo_parts(s);
+                let px = sq * 2.0 + gap;
+                let blue = Rgba(0.36, 0.68, 1.0, 1.0);
+                self.g.surface(px, px, |dc| {
+                    for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        let l = x * (sq + gap);
+                        let t = y * (sq + gap);
+                        Gfx::fill_rect(dc, rect(l, t, l + sq, t + sq), blue);
+                    }
+                })
+            }
+            Content::App { sources, hicon, letter } => {
+                let px = (w * 1.25).round();
+                let mut got = None;
+                for src in sources {
+                    got = self.g.shell_icon(src, px);
+                    if got.is_some() {
+                        break;
+                    }
+                }
+                if got.is_none() {
+                    if let Some(h) = hicon {
+                        got = self.g.hicon(HICON(*h as _), px);
+                    }
+                }
+                if got.is_none() {
+                    let l = self.g.layout(letter, px * 0.45, true, 0, px);
+                    got = self.g.surface(px, px, |dc| {
+                        Gfx::fill_round(dc, rect(0.0, 0.0, px, px), px * 0.22, Rgba(0.32, 0.36, 0.45, 1.0));
+                        if let Some(l) = &l {
+                            Gfx::draw_layout(dc, l, (px - l.w) / 2.0, (px - l.h) / 2.0, white);
+                        }
+                    });
+                }
+                got
+            }
+            Content::Tray { hicon } => {
+                let px = (18.0 * s).round();
+                hicon.and_then(|h| self.g.hicon(HICON(h as _), px))
+            }
+            Content::Glyph { glyph, alpha } => self.g.text(glyph, 16.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.95 * alpha)),
+            Content::Text { text } => self.g.text(text, 12.0 * s, false, 0, white),
+            Content::Clock { time, date } => {
+                let tl = self.g.layout(time, 13.5 * s, true, 0, 400.0);
+                let dl = self.g.layout(date, 11.5 * s, false, 0, 400.0);
+                match (tl, dl) {
+                    (Some(tl), Some(dl)) => {
+                        let sw = tl.w.max(dl.w) + 2.0;
+                        let sh = tl.h + dl.h;
+                        self.g.surface(sw, sh, |dc| {
+                            Gfx::draw_layout(dc, &tl, ((sw - tl.w) / 2.0).round(), 0.0, Rgba(1.0, 1.0, 1.0, 1.0));
+                            Gfx::draw_layout(dc, &dl, ((sw - dl.w) / 2.0).round(), tl.h, Rgba(1.0, 1.0, 1.0, 0.72));
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Content::Sep => None,
+        };
+        self.surfaces.insert(spec.key.clone(), surface.clone());
+        // Keep the cache from growing forever (clock text, tray animations).
+        if self.surfaces.len() > 400 {
+            let live: HashSet<String> = self.items.values().map(|i| i.key.clone()).collect();
+            self.surfaces.retain(|k, _| live.contains(k) || *k == spec.key);
+        }
+        surface
+    }
+
+    /// Target scale per item id (missing = 1.0). Growth is quick, shrinking slightly
+    /// slower, so moving along the dock reads as "this one" rather than a wave.
+    pub fn set_scales(&mut self, targets: &HashMap<String, f32>) {
+        let c = self.g.c.clone();
+        let ease = self.g.ease.clone();
+        for (id, iv) in self.items.iter_mut() {
+            if !iv.magnify {
+                continue;
+            }
+            let t = targets.get(id).copied().unwrap_or(1.0);
+            if (t - iv.scale_target).abs() < 0.001 {
+                continue;
+            }
+            let ms = if t > iv.scale_target { 100.0 } else { 130.0 };
+            iv.scale_target = t;
+            let _ = (|| -> Result<()> {
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: t, Y: t, Z: 1.0 }, &ease)?;
+                a.SetDuration(ts(ms))?;
+                iv.sprite.StartAnimation(h!("Scale"), &a)
+            })();
+        }
+    }
+
+    /// Slightly dimmed at rest, full brightness on hover; instant.
+    pub fn set_bright(&mut self, id: &str, bright: bool) {
+        if let Some(iv) = self.items.get(id) {
+            let _ = iv.sprite.SetOpacity(if bright { 1.0 } else { 0.8 });
+        }
+    }
+
+    /// The pill behind the hovered tray/status item: it snaps, no transition.
+    pub fn set_highlight(&mut self, r: Option<(f32, f32, f32, f32)>) {
+        let _ = (|| -> Result<()> {
+            match r {
+                Some((l, t, rr, b)) => {
+                    self.highlight.SetOffset(Vector3 { X: l, Y: t, Z: 0.0 })?;
+                    self.highlight.SetSize(Vector2 { X: rr - l, Y: b - t })?;
+                    self.highlight.SetOpacity(1.0)?;
+                }
+                None => self.highlight.SetOpacity(0.0)?,
+            }
+            Ok(())
+        })();
+    }
+
+    /// Shows (or moves) the hover label in the overlay band, centred over `cx`. Returns
+    /// whether the overlay window needs to be visible.
+    pub fn set_label(&mut self, text: Option<&str>, cx: f32, band_w: f32) -> bool {
+        let r = (|| -> Result<bool> {
+            let Some(text) = text.filter(|t| !t.is_empty()) else {
+                if self.label_shown {
+                    self.label.StopAnimation(h!("Opacity"))?;
+                    self.label.SetOpacity(0.0)?;
+                    self.label_shown = false;
+                }
+                return Ok(false);
+            };
+            let s = self.scale;
+            if text != self.label_text {
+                let l = self.g.layout(text, 12.5 * s, false, 0, 520.0 * s);
+                if let Some(l) = l {
+                    let pad = (10.0 * s).round();
+                    let w = l.w + pad * 2.0;
+                    let hh = (l.h + 10.0 * s).round();
+                    if let Some(surf) = self.g.surface(w, hh, |dc| {
+                        Gfx::fill_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(0.11, 0.11, 0.13, 0.94));
+                        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(1.0, 1.0, 1.0, 0.14), 1.0);
+                        Gfx::draw_layout(dc, &l, pad, ((hh - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 1.0));
+                    }) {
+                        self.label.SetBrush(&surf.brush)?;
+                        self.label.SetSize(Vector2 { X: surf.w, Y: surf.h })?;
+                    }
+                }
+                self.label_text = text.to_string();
+            }
+            let size = self.label.Size()?;
+            let x = (cx - size.X / 2.0).clamp(4.0, (band_w - size.X - 4.0).max(4.0)).round();
+            let y = (self.band_h - size.Y - 6.0 * s).round();
+            // Labels snap to the hovered item; only their first appearance fades, briefly.
+            self.label.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+            if !self.label_shown {
+                self.label.SetOpacity(0.0)?;
+                self.label.StartAnimation(h!("Opacity"), &self.scalar(1.0, 70.0)?)?;
+                self.label_shown = true;
+            }
+            Ok(true)
+        })();
+        r.unwrap_or(false)
+    }
+
+    /// Drops faded-out items from the tree.
+    pub fn gc(&mut self) {
+        let Ok(kids) = self.items_root.Children() else { return };
+        self.dying.retain(|(v, t)| {
+            if t.elapsed().as_millis() > 250 {
+                let _ = kids.Remove(v);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}

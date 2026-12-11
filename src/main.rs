@@ -7,8 +7,10 @@
 //!   rust-dock --restore       bring the taskbar back after the dock was killed
 
 mod dock;
+mod gfx;
+mod menu;
 mod pins;
-mod render;
+mod scene;
 mod status;
 mod taskbar;
 mod tray;
@@ -91,4 +93,8 @@ fn main() {
 
     log!("---- rust-dock starting ----");
     dock::run(dock::Options { hide_taskbar: !has("--keep-taskbar"), tray: !has("--no-tray") });
+    // Everything is restored by now. Skip thread-local teardown of the compositor objects
+    // (their destruction after the dispatcher queue is gone ended the process with an
+    // error code).
+    std::process::exit(0);
 }
