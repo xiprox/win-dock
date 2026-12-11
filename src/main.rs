@@ -1,0 +1,94 @@
+//! rust-dock: a prototype macOS-style dock that replaces the Windows 11 taskbar.
+//!
+//!   rust-dock                 run the dock (hides the taskbar, hosts the tray)
+//!   rust-dock --keep-taskbar  run without touching explorer's taskbar
+//!   rust-dock --no-tray       run without taking over the notification area
+//!   rust-dock --list          print every top-level window and why it is / isn't in the dock
+//!   rust-dock --restore       bring the taskbar back after the dock was killed
+
+mod dock;
+mod pins;
+mod render;
+mod status;
+mod taskbar;
+mod tray;
+mod util;
+mod winlist;
+
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::core::{BOOL, w};
+
+unsafe extern "system" fn on_console_ctrl(_ctrl: u32) -> BOOL {
+    // Ctrl+C / console closed: let the UI thread run the normal shutdown, which restores
+    // the taskbar, then give it a moment before the system ends the process.
+    dock::post_close();
+    std::thread::sleep(std::time::Duration::from_millis(3000));
+    BOOL(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    if has("--restore") {
+        taskbar::restore_from_state_file();
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--open") {
+        // Test hook: open a Windows flyout through the same code the dock's clicks use.
+        match args.get(i + 1).map(String::as_str) {
+            Some("quick") => status::open_quick_settings(),
+            Some("notifications") => status::open_notification_center(),
+            Some("start") => status::open_start_menu(),
+            Some("quick-uri") => println!("ok={}", status::open_quick_settings_uri()),
+            Some("notifications-uri") => println!("ok={}", status::open_notification_center_uri()),
+            _ => println!("--open quick|notifications|start|quick-uri|notifications-uri"),
+        }
+        return;
+    }
+    if has("--quit") {
+        // Ask a running dock to shut down cleanly (it restores the taskbar on the way out).
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+        match unsafe { FindWindowW(w!("RustDock"), None) } {
+            Ok(h) if !h.is_invalid() => unsafe {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                println!("asked the running dock to quit");
+            },
+            _ => println!("no running dock found"),
+        }
+        return;
+    }
+    if has("--list") {
+        winlist::dump(Some(&winlist::DesktopOracle::spawn()));
+        return;
+    }
+
+    unsafe {
+        let _mutex = CreateMutexW(None, true, w!("Local\\rust-dock-singleton"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            eprintln!("rust-dock is already running");
+            return;
+        }
+        let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true);
+    }
+
+    // A panic inside a window procedure aborts the process; put the taskbar back first.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log!("PANIC: {info}");
+        dock::emergency_restore();
+        default_hook(info);
+    }));
+
+    log!("---- rust-dock starting ----");
+    dock::run(dock::Options { hide_taskbar: !has("--keep-taskbar"), tray: !has("--no-tray") });
+}
