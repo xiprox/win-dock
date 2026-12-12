@@ -69,6 +69,13 @@ fn main() {
         }
         return;
     }
+    if has("--pins") {
+        // Runs the same pin sync the dock does at startup and prints the result.
+        for (i, p) in pins::load().iter().enumerate() {
+            println!("{:>2}. {:<22} {}", i + 1, p.name, p.entry);
+        }
+        return;
+    }
     if has("--selftest-tray") {
         tray::selftest();
         return;

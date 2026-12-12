@@ -95,48 +95,196 @@ fn taskbar_pin_dir() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
 }
 
-pub fn load() -> Vec<Pin> {
-    let entries: Vec<String> = match std::fs::read_to_string(pins_file()) {
-        Ok(s) => s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
-        Err(_) => {
-            // First run: import the Windows taskbar's pins.
-            let mut v: Vec<String> = taskbar_pin_dir()
-                .and_then(|d| std::fs::read_dir(d).ok())
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            v.sort();
-            save_entries(&v);
-            log!("pins: imported {} pins from the Windows taskbar", v.len());
-            v
-        }
-    };
-    let pins: Vec<Pin> = entries.iter().map(|e| resolve(e)).collect();
-    for p in &pins {
-        log!("pins: {} target={:?} args={:?} aumid={:?}", p.name, p.target, p.args, p.aumid);
-    }
-    pins
+/// The taskbar's pins as of the last sync, to tell what changed on the taskbar since.
+fn snapshot_file() -> std::path::PathBuf {
+    state_dir().join("pins-taskbar.txt")
 }
 
-fn save_entries(entries: &[String]) {
-    let mut s = String::from("# rust-dock pins: a .lnk path, an exe path, or a packaged app AUMID per line\n");
+fn read_list(path: &std::path::Path) -> Option<Vec<String>> {
+    let s = std::fs::read_to_string(path).ok()?;
+    Some(s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
+}
+
+fn write_list(path: &std::path::Path, header: &str, entries: &[String]) {
+    let mut s = format!("# {header}\n");
     for e in entries {
         s.push_str(e);
         s.push('\n');
     }
-    let _ = std::fs::write(pins_file(), s);
+    let _ = std::fs::write(path, s);
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn has(list: &[String], e: &str) -> bool {
+    list.iter().any(|x| same(x, e))
+}
+
+/// Pins, kept in step with the Windows taskbar one way: on every start, pins added on
+/// the taskbar since the last sync appear in the dock (next to their taskbar neighbour)
+/// and pins removed there disappear; pins added or removed in the dock stay as they are.
+/// The taskbar's own pins are never written.
+pub fn load() -> Vec<Pin> {
+    let now = taskbar_entries();
+    let dock = read_list(&pins_file());
+    let snapshot = read_list(&snapshot_file());
+    let merged = match (dock, snapshot) {
+        (None, _) => now.clone(),
+        // First sync with order: the taskbar's order, then anything only the dock has.
+        (Some(d), None) => {
+            let mut v = now.clone();
+            for e in d {
+                if !has(&v, &e) {
+                    v.push(e);
+                }
+            }
+            v
+        }
+        (Some(mut d), Some(s)) => {
+            let removed: Vec<String> = s.iter().filter(|e| !has(&now, e)).cloned().collect();
+            d.retain(|e| !has(&removed, e));
+            for (i, e) in now.iter().enumerate() {
+                if has(&s, e) || has(&d, e) {
+                    continue;
+                }
+                let after = now[..i].iter().rev().find_map(|p| d.iter().position(|x| same(x, p)));
+                match after {
+                    Some(p) => d.insert(p + 1, e.clone()),
+                    None => d.insert(0, e.clone()),
+                }
+                log!("pins: new on the taskbar: {e}");
+            }
+            for e in &removed {
+                log!("pins: removed from the taskbar: {e}");
+            }
+            d
+        }
+    };
+    write_list(&pins_file(), "rust-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &merged);
+    write_list(&snapshot_file(), "the Windows taskbar's pins at the last sync (rust-dock reads, never writes, the taskbar)", &now);
+    let pins: Vec<Pin> = merged.iter().map(|e| resolve(e)).collect();
+    for p in &pins {
+        log!("pins: {} entry={} target={:?} aumid={:?}", p.name, p.entry, p.target, p.aumid);
+    }
+    pins
+}
+
+/// The taskbar's pins in its own order, from the Taskband\Favorites blob: a list of
+/// records `[u8 flag][u32 size][ITEMIDLIST]`, which the shell turns back into items
+/// (shortcut files, or AppsFolder entries for packaged apps). Falls back to the shortcut
+/// folder, unordered, if the blob is missing.
+fn taskbar_entries() -> Vec<String> {
+    let blob = favorites_blob();
+    let mut out = Vec::new();
+    if let Some(b) = &blob {
+        let mut pos = 0usize;
+        while pos + 5 <= b.len() {
+            let size = u32::from_le_bytes(b[pos + 1..pos + 5].try_into().unwrap()) as usize;
+            if size < 2 || pos + 5 + size > b.len() {
+                break;
+            }
+            let mut pidl = b[pos + 5..pos + 5 + size].to_vec();
+            pidl.extend_from_slice(&[0, 0, 0, 0]);
+            if let Some(e) = entry_from_pidl(&pidl) {
+                if !has(&out, &e) {
+                    out.push(e);
+                }
+            }
+            pos += 5 + size;
+        }
+    }
+    if out.is_empty() {
+        let mut v: Vec<String> = taskbar_pin_dir()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        log!("pins: no pin order from the taskbar, using the shortcut folder ({} pins)", v.len());
+        return v;
+    }
+    log!("pins: the taskbar has {} pins", out.len());
+    out
+}
+
+fn favorites_blob() -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+    unsafe {
+        let key = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+        let name = windows::core::w!("Favorites");
+        let mut len = 0u32;
+        if RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY, None, None, Some(&mut len)).is_err() || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as _), Some(&mut len)).ok().ok()?;
+        buf.truncate(len as usize);
+        Some(buf)
+    }
+}
+
+const APPS_FOLDER: &str = "::{4234D49B-0245-4DF3-B780-3893943456E1}\\";
+
+fn entry_from_pidl(pidl: &[u8]) -> Option<String> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    unsafe {
+        let item: IShellItem = SHCreateItemFromIDList(pidl.as_ptr() as *const ITEMIDLIST).ok()?;
+        let p = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
+        let s = crate::util::from_pwstr(p);
+        CoTaskMemFree(Some(p.0 as _));
+        if s.len() > APPS_FOLDER.len() && s[..APPS_FOLDER.len()].eq_ignore_ascii_case(APPS_FOLDER) {
+            return Some(format!("app:{}", &s[APPS_FOLDER.len()..]));
+        }
+        if s.is_empty() || s.starts_with("::") {
+            log!("pins: skipped a taskbar pin the dock can't use: {s}");
+            return None;
+        }
+        // A file path (C:\..., \\server\...) is a shortcut or exe; anything else is the
+        // app ID of an AppsFolder entry (packaged apps resolve to their bare AUMID).
+        let is_path = s.get(1..3) == Some(":\\") || s.starts_with("\\\\");
+        Some(if is_path { s } else { format!("app:{s}") })
+    }
+}
+
+/// Display name of an AppsFolder entry (what Start shows).
+fn apps_folder_name(aumid: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+    unsafe {
+        let p = wide(&format!("shell:AppsFolder\\{aumid}"));
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
+        let n = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let s = crate::util::from_pwstr(n);
+        CoTaskMemFree(Some(n.0 as _));
+        if s.is_empty() { None } else { Some(s) }
+    }
 }
 
 pub fn save(pins: &[Pin]) {
-    save_entries(&pins.iter().map(|p| p.entry.clone()).collect::<Vec<_>>());
+    let entries: Vec<String> = pins.iter().map(|p| p.entry.clone()).collect();
+    write_list(&pins_file(), "rust-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &entries);
 }
 
 pub fn resolve(entry: &str) -> Pin {
+    // AppsFolder entries: packaged apps and Start-menu apps, launched by AUMID.
+    if let Some(aumid) = entry.strip_prefix("app:") {
+        let name = apps_folder_name(aumid).unwrap_or_else(|| aumid.rsplit(['!', '\\']).next().unwrap_or(aumid).to_string());
+        return Pin {
+            name,
+            launch: format!("shell:AppsFolder\\{aumid}"),
+            entry: entry.to_string(),
+            target: None,
+            args: String::new(),
+            aumid: Some(aumid.to_string()),
+        };
+    }
     let lower = entry.to_lowercase();
     if lower.ends_with(".lnk") {
         let name = std::path::Path::new(entry).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -154,9 +302,9 @@ pub fn resolve(entry: &str) -> Pin {
             aumid: None,
         };
     }
-    // Packaged app AUMID (e.g. Microsoft.WindowsCalculator_8wekyb3d8bbwe!App).
+    // A bare AUMID (older pins.txt lines, "Pin to dock" on a packaged app).
     Pin {
-        name: entry.split('!').next().unwrap_or(entry).split('_').next().unwrap_or(entry).rsplit('.').next().unwrap_or(entry).to_string(),
+        name: apps_folder_name(entry).unwrap_or_else(|| entry.split('!').next().unwrap_or(entry).to_string()),
         launch: format!("shell:AppsFolder\\{entry}"),
         entry: entry.to_string(),
         target: None,
