@@ -1,12 +1,12 @@
-//! The volume pop-up, drawn like Windows 11's own volume controls: per app an icon and a
+//! The volume pop-up, drawn like Windows 11's own volume controls: per app an icon, a
 //! standard Fluent slider (thin rounded track, filled in the user's accent colour; a dark
-//! knob with an accent dot that grows on hover and shrinks while dragging), and "All
-//! sound" at the bottom, closest to the dock's volume icon. The level appears in a small
-//! tooltip above the knob while dragging or scrolling, as Windows' sliders do.
+//! knob with an accent dot that grows on hover and shrinks while dragging) and the level
+//! as a number on the right; "All sound" at the bottom, closest to the dock's volume icon.
 //!
-//! Drag a slider or scroll over a row to set a level; click the icon to mute. The dot
-//! growing on the hovered row is the cue that scrolling acts on it. (Sound settings lives
-//! in the volume icon's right-click menu.)
+//! Drag a slider or scroll over a row to set a level; click the icon to mute. A muted row
+//! fades (icon, slider and number) and its icon gets a small crossed badge. The dot growing
+//! on the hovered row is the cue that scrolling acts on it. (Sound settings lives in the
+//! volume icon's right-click menu.)
 
 use std::cell::RefCell;
 
@@ -26,9 +26,10 @@ use crate::gfx::{Gfx, Rgba, Surface, rect};
 use crate::popup::{self, Card};
 use crate::util::{get_x_lparam, get_y_lparam};
 
-const TIMER_TIP: usize = 2;
 const KNOB: f32 = 20.0;
 const DOT: f32 = 12.0;
+/// How far a muted row fades.
+const MUTED: f32 = 0.25;
 
 enum Target {
     Master(IAudioEndpointVolume),
@@ -68,10 +69,16 @@ struct Row {
     icon_rect: (f32, f32, f32, f32),
     track: (f32, f32, f32),
     icon: SpriteVisual,
+    /// Everything that fades when muted: track, fill and knob.
+    slider: ContainerVisual,
     fill: SpriteVisual,
     knob: ContainerVisual,
     dot: SpriteVisual,
+    num: SpriteVisual,
+    num_right: f32,
+    badge: SpriteVisual,
     value: f32,
+    shown: u32,
     muted: bool,
 }
 
@@ -83,7 +90,6 @@ struct State {
     hover_row: Option<usize>,
     dragging: Option<usize>,
     icon_press: Option<usize>,
-    tip: SpriteVisual,
     done: bool,
 }
 
@@ -187,12 +193,22 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
         Gfx::fill_round(dc, rect(0.0, 0.0, knob_px, knob_px), knob_px / 2.0, Rgba(0.27, 0.27, 0.27, 1.0));
         Gfx::stroke_round(dc, rect(0.5, 0.5, knob_px - 0.5, knob_px - 0.5), knob_px / 2.0 - 0.5, Rgba(1.0, 1.0, 1.0, 0.09), 1.0);
     });
+    // The muted badge: a small dark disc with a fine cross, for the icon's corner.
+    let badge_px = px(13.0);
+    let cross = g.layout("\u{E711}", 6.5 * s, false, 1, 100.0);
+    let badge_surf = g.surface(badge_px, badge_px, |dc| {
+        Gfx::fill_round(dc, rect(0.0, 0.0, badge_px, badge_px), badge_px / 2.0, Rgba(0.14, 0.14, 0.15, 1.0));
+        Gfx::stroke_round(dc, rect(0.5, 0.5, badge_px - 0.5, badge_px - 0.5), badge_px / 2.0 - 0.5, Rgba(1.0, 1.0, 1.0, 0.22), 1.0);
+        if let Some(c) = &cross {
+            Gfx::draw_layout(dc, c, ((badge_px - c.w) / 2.0).round(), ((badge_px - c.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 0.95));
+        }
+    });
 
     let mut rows = Vec::new();
     let mut y = pad;
     for a in apps {
         let glyph = if a.system { "\u{EA8F}" } else { "\u{E767}" };
-        if let Some(r) = make_row(g, &content, Target::App(a.volume), a.exe.as_deref(), glyph, y, card_w, accent, knob_surf.as_ref(), s) {
+        if let Some(r) = make_row(g, &content, Target::App(a.volume), a.exe.as_deref(), glyph, y, card_w, accent, knob_surf.as_ref(), badge_surf.as_ref(), s) {
             rows.push(r);
         }
         y += row_h;
@@ -202,17 +218,14 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
         y += sep;
     }
     // "All sound" last: right above the dock's volume icon.
-    if let Some(r) = make_row(g, &content, Target::Master(master), None, "\u{E767}", y, card_w, accent, knob_surf.as_ref(), s) {
+    if let Some(r) = make_row(g, &content, Target::Master(master), None, "\u{E767}", y, card_w, accent, knob_surf.as_ref(), badge_surf.as_ref(), s) {
         rows.push(r);
     }
-    let Ok(tip) = g.c.CreateSpriteVisual() else { return };
-    let _ = tip.SetOpacity(0.0);
-    let _ = content.Children().and_then(|k| k.InsertAtTop(&tip));
     let hwnd = card.hwnd;
-    let mut state = State { card, g: g.clone(), scale: s, rows, hover_row: None, dragging: None, icon_press: None, tip, done: false };
+    let mut state = State { card, g: g.clone(), scale: s, rows, hover_row: None, dragging: None, icon_press: None, done: false };
     for i in 0..state.rows.len() {
         let (v, m) = state.rows[i].target.read();
-        apply(&mut state, i, v, m);
+        apply(&mut state, i, v, m, false);
     }
     MIXER.with(|m| *m.borrow_mut() = Some(state));
     popup::modal_loop(|| MIXER.with(|m| m.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
@@ -233,6 +246,7 @@ fn make_row(
     card_w: f32,
     accent: Rgba,
     knob_surf: Option<&Surface>,
+    badge_surf: Option<&Surface>,
     s: f32,
 ) -> Option<Row> {
     let px = |v: f32| (v * s).round();
@@ -246,11 +260,13 @@ fn make_row(
         None => g.c.CreateSpriteVisual().ok()?,
     };
     let x0 = px(56.0);
-    let x1 = card_w - px(20.0);
+    let x1 = card_w - px(60.0);
     let th = px(4.0);
+    let slider = g.c.CreateContainerVisual().ok()?;
+    parent.Children().ok()?.InsertAtTop(&slider).ok()?;
     // Fluent dark slider: unfilled track at ~54% white, filled part in the accent.
-    let _ = popup::solid(g, parent, Rgba(1.0, 1.0, 1.0, 0.54), x0, (cy - th / 2.0).round(), x1 - x0, th, th / 2.0).ok()?;
-    let fill = popup::solid(g, parent, accent, x0, (cy - th / 2.0).round(), 0.0, th, th / 2.0).ok()?;
+    let _ = popup::solid(g, &slider, Rgba(1.0, 1.0, 1.0, 0.54), x0, (cy - th / 2.0).round(), x1 - x0, th, th / 2.0).ok()?;
+    let fill = popup::solid(g, &slider, accent, x0, (cy - th / 2.0).round(), 0.0, th, th / 2.0).ok()?;
     let knob = g.c.CreateContainerVisual().ok()?;
     let k = px(KNOB);
     knob.SetSize(Vector2 { X: k, Y: k }).ok()?;
@@ -260,19 +276,47 @@ fn make_row(
     let d = px(DOT);
     let dot = popup::solid(g, &knob, accent, (k - d) / 2.0, (k - d) / 2.0, d, d, d / 2.0).ok()?;
     dot.SetCenterPoint(Vector3 { X: d / 2.0, Y: d / 2.0, Z: 0.0 }).ok()?;
-    parent.Children().ok()?.InsertAtTop(&knob).ok()?;
+    slider.Children().ok()?.InsertAtTop(&knob).ok()?;
+    let num = g.c.CreateSpriteVisual().ok()?;
+    parent.Children().ok()?.InsertAtTop(&num).ok()?;
+    // The muted badge on the icon's bottom-right corner (stays crisp while the rest fades).
+    let badge = match badge_surf {
+        Some(b) => popup::sprite(g, parent, b, icon_x + icon_sz - b.w + px(4.0), cy + icon_sz / 2.0 - b.h + px(4.0)).ok()?,
+        None => g.c.CreateSpriteVisual().ok()?,
+    };
+    badge.SetOpacity(0.0).ok()?;
     Some(Row {
         target,
         span: (top, top + row_h),
         icon_rect: (icon_x - px(6.0), cy - icon_sz / 2.0 - px(6.0), icon_x + icon_sz + px(6.0), cy + icon_sz / 2.0 + px(6.0)),
         track: (x0, x1, cy),
         icon,
+        slider,
         fill,
         knob,
         dot,
+        num,
+        num_right: card_w - px(18.0),
+        badge,
         value: -1.0,
+        shown: u32::MAX,
         muted: false,
     })
+}
+
+/// A quick opacity change (the mute fade).
+fn fade(g: &Gfx, v: &impl windows::core::Interface, to: f32, animate: bool) {
+    let Ok(obj) = v.cast::<windows::UI::Composition::Visual>() else { return };
+    if !animate {
+        let _ = obj.SetOpacity(to);
+        return;
+    }
+    let _ = (|| -> windows::core::Result<()> {
+        let a = g.c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, to, &g.ease)?;
+        a.SetDuration(crate::gfx::ts(140.0))?;
+        obj.StartAnimation(windows::core::h!("Opacity"), &a)
+    })();
 }
 
 /// Fluent's knob states: the dot grows on hover, shrinks while pressed.
@@ -291,8 +335,19 @@ fn set_hover_row(s: &mut State, idx: Option<usize>) {
     }
 }
 
-fn apply(s: &mut State, i: usize, v: f32, m: bool) {
+/// Puts a row's level and mute state on screen. `animate`: fade (user action) or snap.
+fn apply(s: &mut State, i: usize, v: f32, m: bool, animate: bool) {
     let sc = s.scale;
+    let pct = (v * 100.0).round() as u32;
+    // The number, in Windows' secondary text colour, right-aligned in a fixed column.
+    let surf = if s.rows[i].shown != pct {
+        let text = pct.to_string();
+        s.g.layout(&text, 13.0 * sc, false, 0, 200.0).and_then(|l| s.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.79))))
+    } else {
+        None
+    };
+    let mute_changed = s.rows[i].muted != m || s.rows[i].value < 0.0;
+    let g = s.g.clone();
     let r = &mut s.rows[i];
     r.value = v;
     r.muted = m;
@@ -300,32 +355,21 @@ fn apply(s: &mut State, i: usize, v: f32, m: bool) {
     let w = ((x1 - x0) * v.clamp(0.0, 1.0)).round();
     let k = (KNOB * sc).round();
     let _ = r.fill.SetSize(Vector2 { X: w, Y: (4.0 * sc).round() });
-    let _ = r.fill.SetOpacity(if m { 0.0 } else { 1.0 });
-    let _ = r.dot.SetOpacity(if m { 0.35 } else { 1.0 });
     let _ = r.knob.SetOffset(Vector3 { X: (x0 + w - k / 2.0).round(), Y: (cy - k / 2.0).round(), Z: 0.0 });
-    let _ = r.icon.SetOpacity(if m { 0.4 } else { 1.0 });
-}
-
-/// The level in a small tooltip above the knob (while dragging or scrolling).
-fn show_tip(s: &mut State, i: usize) {
-    let sc = s.scale;
-    let text = format!("{}", (s.rows[i].value * 100.0).round() as u32);
-    let Some(l) = s.g.layout(&text, 12.0 * sc, false, 0, 200.0) else { return };
-    let pw = (l.w + 16.0 * sc).max(32.0 * sc).round();
-    let ph = (l.h + 8.0 * sc).round();
-    let Some(surf) = s.g.surface(pw, ph, |dc| {
-        Gfx::fill_round(dc, rect(0.0, 0.0, pw, ph), 4.0 * sc, Rgba(0.17, 0.17, 0.17, 1.0));
-        Gfx::stroke_round(dc, rect(0.5, 0.5, pw - 0.5, ph - 0.5), 4.0 * sc - 0.5, Rgba(1.0, 1.0, 1.0, 0.08), 1.0);
-        Gfx::draw_layout(dc, &l, ((pw - l.w) / 2.0).round(), ((ph - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 1.0));
-    }) else {
-        return;
-    };
-    let (x0, x1, cy) = s.rows[i].track;
-    let kx = x0 + (x1 - x0) * s.rows[i].value.clamp(0.0, 1.0);
-    let _ = s.tip.SetBrush(&surf.brush);
-    let _ = s.tip.SetSize(Vector2 { X: surf.w, Y: surf.h });
-    let _ = s.tip.SetOffset(Vector3 { X: (kx - surf.w / 2.0).round(), Y: (cy - (KNOB * sc) / 2.0 - surf.h - 6.0 * sc).round(), Z: 0.0 });
-    let _ = s.tip.SetOpacity(1.0);
+    if let Some(surf) = surf {
+        let _ = r.num.SetBrush(&surf.brush);
+        let _ = r.num.SetSize(Vector2 { X: surf.w, Y: surf.h });
+        let _ = r.num.SetOffset(Vector3 { X: (r.num_right - surf.w).round(), Y: (cy - surf.h / 2.0).round(), Z: 0.0 });
+        r.shown = pct;
+    }
+    if mute_changed {
+        // Muted: icon, slider and number fade right down; the crossed badge appears.
+        let o = if m { MUTED } else { 1.0 };
+        fade(&g, &r.icon, o, animate);
+        fade(&g, &r.slider, o, animate);
+        fade(&g, &r.num, o, animate);
+        fade(&g, &r.badge, if m { 1.0 } else { 0.0 }, animate);
+    }
 }
 
 fn set_from_x(s: &mut State, i: usize, x: f32) {
@@ -338,8 +382,7 @@ fn set_from_x(s: &mut State, i: usize, x: f32) {
     } else {
         s.rows[i].muted
     };
-    apply(s, i, v, m);
-    show_tip(s, i);
+    apply(s, i, v, m, true);
 }
 
 fn row_at(s: &State, y: f32) -> Option<usize> {
@@ -403,12 +446,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let m = !s.rows[i].muted;
                         s.rows[i].target.set_mute(m);
                         let v = s.rows[i].value;
-                        apply(s, i, v, m);
+                        apply(s, i, v, m, true);
                     }
                 }
                 if let Some(i) = s.dragging.take() {
                     set_dot(&s.rows[i], s.hover_row == Some(i), false);
-                    unsafe { SetTimer(Some(hwnd), TIMER_TIP, 500, None) };
                 }
                 unsafe {
                     let _ = ReleaseCapture();
@@ -425,18 +467,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let v = (s.rows[i].value + 0.02 * notches).clamp(0.0, 1.0);
                     s.rows[i].target.set(v);
                     let m = s.rows[i].muted;
-                    apply(s, i, v, m);
-                    show_tip(s, i);
-                    unsafe { SetTimer(Some(hwnd), TIMER_TIP, 900, None) };
-                }
-                true
-            }
-            WM_TIMER if wp.0 == TIMER_TIP => {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_TIP);
-                }
-                if s.dragging.is_none() {
-                    let _ = s.tip.SetOpacity(0.0);
+                    apply(s, i, v, m, true);
                 }
                 true
             }
