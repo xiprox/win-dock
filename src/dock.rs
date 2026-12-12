@@ -666,7 +666,10 @@ thread_local! {
 /// again; the next click, however quick, does.
 fn reopen_blocked(tag: u8, anchor_x: i32) -> bool {
     let pressed = LAST_PRESS.get();
-    LAST_CLOSED.get().is_some_and(|(t, x, at)| t == tag && x == anchor_x && pressed.is_some_and(|p| at >= p))
+    // The overflow's outside-click hook sees the press before the dock's window does, so a
+    // close up to 150 ms before the press message still belongs to that press.
+    let slack = std::time::Duration::from_millis(150);
+    LAST_CLOSED.get().is_some_and(|(t, x, at)| t == tag && x == anchor_x && pressed.is_some_and(|p| at + slack >= p))
 }
 
 fn note_closed(tag: u8, anchor_x: i32) {
@@ -1671,6 +1674,8 @@ impl Dock {
                 None => {}
             }
         }
+        // A preview carries the label as its bottom row: no second one under it.
+        let label = if app_with_windows.is_some() && crate::preview::is_visible() { None } else { label };
         let (cx, hl) = match idx.and_then(|i| self.items.get(i)) {
             Some(it) => {
                 let hl = match it.kind {
@@ -1712,12 +1717,24 @@ impl Dock {
             .iter()
             .map(|w| crate::preview::WinTile { hwnd: w.hwnd, title: w.title.clone(), minimized: w.minimized, elsewhere: w.other_desktop })
             .collect();
-        // Above the hover label, which stays where it is (scene.rs puts it at the bottom of
-        // the label band).
+        // The hover label grows into the preview: it starts as the label, in the label's
+        // place (scene.rs keeps it at the bottom of the label band, above the dock), and the
+        // label itself goes as the preview takes over.
+        let band = self.s(LABEL_BAND) as i32;
         let mut anchor = self.screen_anchor(item);
-        anchor.y = self.win.top - self.s(LABEL_BAND) as i32 + self.s(12.0) as i32;
+        anchor.y = self.win.top - self.s(6.0) as i32;
+        let from = self.scene.label_now().map(|((l, t, r, b), _)| RECT {
+            left: self.win.left + l as i32,
+            top: self.win.top - band + t as i32,
+            right: self.win.left + r as i32,
+            bottom: self.win.top - band + b as i32,
+        });
+        let label = self.label_for(item);
         let (id, name) = (a.id.clone(), a.name.clone());
-        crate::preview::show(&mut self.scene.g, self.hwnd, &id, &name, &tiles, anchor, self.scale, self.mon);
+        crate::preview::show(&mut self.scene.g, self.hwnd, &id, &name, &label, &tiles, anchor, from, self.scale, self.mon);
+        if crate::preview::is_visible() {
+            self.scene.drop_label();
+        }
     }
 
     /// Keeps an open preview in step with the app's windows (closed, opened, retitled).

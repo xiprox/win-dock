@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, w};
 use windows_numerics::{Vector2, Vector3};
 
-use crate::gfx::{Gfx, Rgba, rect};
+use crate::gfx::{Gfx, Rgba};
 use crate::popup;
 use crate::util::{get_x_lparam, get_y_lparam};
 
@@ -114,12 +114,12 @@ struct State {
 }
 
 const TIMER_PEEK: usize = 1;
-/// Steps the thumbnails' fade-out, every 16 ms for 7 steps.
+/// Ends the fade-out: the card has faded, drop it.
 const TIMER_FADE_OUT: usize = 2;
-const FADE_STEPS: u32 = 7;
-/// Steps the thumbnails' fade-in alongside the card's (16 ms each).
+/// Steps the thumbnails' fade-in (16 ms ticks): after the card has mostly opened, quickly.
 const TIMER_FADE_IN: usize = 3;
-const FADE_IN_STEPS: u32 = 6;
+const FADE_IN_DELAY: u32 = 7;
+const FADE_IN_STEPS: u32 = 5;
 /// How long the cursor rests on a tile before its window is peeked at; from then on the
 /// peek follows the cursor from tile to tile at once.
 const PEEK_DELAY_MS: u32 = 300;
@@ -242,8 +242,9 @@ fn clear(keep: bool) {
     });
 }
 
-/// Fades the preview out (the card in 110 ms; DWM's thumbnails, which our compositor can't
-/// animate, in steps on a timer), then drops it. Showing it again meanwhile cancels the fade.
+/// Takes the preview away: the images (DWM's, which our compositor can't fade along) go at
+/// once, so they never hang over a fading card; the card fades in 120 ms, then it's dropped.
+/// Showing it again meanwhile cancels this.
 pub fn hide() {
     let fading = PREVIEW.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else { return false };
@@ -251,15 +252,25 @@ pub fn hide() {
         if s.fade_step.is_none() {
             set_peek(s, None);
             s.fade_step = Some(0);
+            unsafe {
+                let _ = KillTimer(Some(s.hwnd), TIMER_FADE_IN);
+                for t in &s.tiles {
+                    if let Some(th) = t.thumb {
+                        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: 0, ..Default::default() };
+                        let _ = DwmUpdateThumbnailProperties(th, &props);
+                    }
+                }
+            }
             let _ = (|| -> windows::core::Result<()> {
                 let c = s.card_visual.Compositor()?;
+                let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 1.0, Y: 1.0 })?;
                 let a = c.CreateScalarKeyFrameAnimation()?;
-                a.InsertKeyFrame(1.0, 0.0)?;
-                a.SetDuration(crate::gfx::ts(110.0))?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+                a.SetDuration(crate::gfx::ts(120.0))?;
                 s.card_visual.StartAnimation(windows::core::h!("Opacity"), &a)
             })();
             unsafe {
-                SetTimer(Some(s.hwnd), TIMER_FADE_OUT, 16, None);
+                SetTimer(Some(s.hwnd), TIMER_FADE_OUT, 130, None);
             }
         }
         true
@@ -327,10 +338,26 @@ fn host(g: &Gfx) -> Option<(HWND, ContainerVisual)> {
     }
 }
 
+/// What the card says in its bottom row, the hover label's place: one window's own title
+/// (Discord's channel, say), or for several windows the label's text (they get a title each).
+fn row_text(wins: &[WinTile], app_name: &str, label: &str) -> String {
+    match wins {
+        [w] if !w.title.trim().is_empty() => w.title.clone(),
+        [_] => app_name.to_string(),
+        _ => label.to_string(),
+    }
+}
+
 /// Shows (or refreshes) the preview for an app. A no-op if it already shows exactly these
 /// windows; otherwise the card is rebuilt.
+///
+/// The hover label grows into it: `from` is the label's screen rectangle, and the card starts
+/// out as exactly that and opens up to its full size, keeping the label as its bottom row
+/// (with the window's title in it when there's one window). The images and the rest follow
+/// once it has opened. Without a label to start from, it opens the same way from a label-sized
+/// row at `anchor` (the bottom centre). Going from one app's preview to the next is instant.
 #[allow(clippy::too_many_arguments)]
-pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[WinTile], anchor: POINT, scale: f32, mon: RECT) {
+pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str, wins: &[WinTile], anchor: POINT, from: Option<RECT>, scale: f32, mon: RECT) {
     if wins.is_empty() {
         hide();
         return;
@@ -344,7 +371,6 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
         return;
     }
     // Rebuild in place: the window stays up while switching from one app to the next.
-    // A fresh preview fades and rises in; going from one app's preview to the next is instant.
     let fresh = !is_visible();
     clear(true);
     let Some((hwnd, root)) = host(g) else { return };
@@ -352,43 +378,74 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
     let px = |v: f32| (v * s).round();
     // Every image has the same height and the same padding round it; its width follows
     // the window's shape (from square to 2:1; beyond that the image is cropped: wide
-    // windows keep their middle, tall ones their top). The title sits centred below.
+    // windows keep their middle, tall ones their top). With several windows each gets its
+    // title below its image; the card's bottom row is the label.
+    let single = wins.len() == 1;
     let img_h = px(124.0);
     let ipad = px(6.0);
-    let title_h = px(28.0);
+    let title_h = if single { 0.0 } else { px(28.0) };
     let gap = px(4.0);
     let pad = px(6.0);
     let margin = px(28.0);
     let plans: Vec<Plan> = wins.iter().map(|w| plan(hwnd, w.hwnd, img_h)).collect();
-    let tile_h = ipad + img_h + title_h;
+    let tile_h = ipad + img_h + if single { ipad } else { title_h };
     let tile_w = |p: &Plan| p.img_w + ipad * 2.0;
     let rows: Vec<Vec<usize>> = (0..wins.len()).collect::<Vec<_>>().chunks(5).map(|c| c.to_vec()).collect();
     let row_w = |r: &[usize]| r.iter().map(|&i| tile_w(&plans[i])).sum::<f32>() + gap * (r.len() as f32 - 1.0);
     let inner_w = rows.iter().map(|r| row_w(r)).fold(0.0f32, f32::max);
-    let card_w = pad * 2.0 + inner_w;
-    let card_h = pad * 2.0 + rows.len() as f32 * tile_h + (rows.len() as f32 - 1.0) * gap;
-    let cx = (anchor.x as f32 - card_w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - card_w - px(8.0)).round();
-    let cy = (anchor.y as f32 - px(6.0) - card_h).round();
+    // The bottom row, exactly the size a label with this text has (scene.rs).
+    let text = row_text(wins, app_name, label);
+    let Some(row_surf) = g.layout(&text, 12.5 * s, false, 0, (pad * 2.0 + inner_w).max(px(360.0)) - px(24.0)).and_then(|l| {
+        let (w, h) = (l.w + 2.0, l.h);
+        g.surface(w, h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 1.0)))
+    }) else {
+        return;
+    };
+    let (row_lw, row_h) = crate::scene::label_size(row_surf.w, row_surf.h, s);
+    let tiles_h = pad + rows.len() as f32 * tile_h + (rows.len() as f32 - 1.0) * gap;
+    let card_w = (pad * 2.0 + inner_w).max(row_lw).round();
+    let card_h = (tiles_h + row_h).round();
+    let tiles_x0 = ((card_w - pad * 2.0 - inner_w) / 2.0).round();
+    // Bottom-aligned with the label, centred on it.
+    let (centre_x, bottom) = match from {
+        Some(f) => ((f.left + f.right) as f32 / 2.0, f.bottom as f32),
+        None => (anchor.x as f32, anchor.y as f32),
+    };
+    let cx = (centre_x - card_w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - card_w - px(8.0)).round();
+    let cy = (bottom - card_h).round();
+    // Where the card starts, in card coordinates: the label, or a label-sized row.
+    let start = match from {
+        Some(f) if fresh => ((f.left as f32 - cx).round(), (f.top as f32 - cy).round(), (f.right - f.left) as f32, (f.bottom - f.top) as f32),
+        _ if fresh => (((card_w - row_lw) / 2.0).round(), card_h - row_h, row_lw, row_h),
+        _ => (0.0, 0.0, card_w, card_h),
+    };
+    let morph = fresh;
 
     let built = (|| -> windows::core::Result<(Vec<Tile>, SpriteVisual, SpriteVisual, ContainerVisual)> {
         let c = g.c.clone();
         let radius = px(8.0);
+        let ms = |v: f32| crate::gfx::ts(v);
         let card = c.CreateContainerVisual()?;
         card.SetOffset(Vector3 { X: margin, Y: margin, Z: 0.0 })?;
+        // The outline everything follows: it opens from `start` to the whole card.
         let geom = c.CreateRoundedRectangleGeometry()?;
-        geom.SetSize(Vector2 { X: card_w, Y: card_h })?;
         geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-        if let Some(mask) = g.surface(card_w, card_h, |dc| Gfx::fill_round(dc, rect(0.0, 0.0, card_w, card_h), radius, Rgba(0.0, 0.0, 0.0, 1.0))) {
-            let shadow = c.CreateDropShadow()?;
-            shadow.SetBlurRadius(26.0 * s)?;
-            shadow.SetOpacity(0.5)?;
-            shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
-            shadow.SetMask(&mask.brush)?;
-            let host = c.CreateSpriteVisual()?;
-            host.SetSize(Vector2 { X: card_w, Y: card_h })?;
-            host.SetShadow(&shadow)?;
-            card.Children()?.InsertAtTop(&host)?;
-        }
+        geom.SetOffset(Vector2 { X: start.0, Y: start.1 })?;
+        geom.SetSize(Vector2 { X: start.2, Y: start.3 })?;
+        // The shadow follows the outline (a plain rectangle: no mask to resize), and fades in.
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetBlurRadius(26.0 * s)?;
+        shadow.SetOpacity(if morph { 0.0 } else { 0.5 })?;
+        shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
+        let host = c.CreateSpriteVisual()?;
+        host.SetShadow(&shadow)?;
+        let follow_off = c.CreateExpressionAnimationWithExpression(windows::core::h!("Vector3(g.Offset.X, g.Offset.Y, 0)"))?;
+        follow_off.SetReferenceParameter(windows::core::h!("g"), &geom)?;
+        host.StartAnimation(windows::core::h!("Offset"), &follow_off)?;
+        let follow_size = c.CreateExpressionAnimationWithExpression(windows::core::h!("g.Size"))?;
+        follow_size.SetReferenceParameter(windows::core::h!("g"), &geom)?;
+        host.StartAnimation(windows::core::h!("Size"), &follow_size)?;
+        card.Children()?.InsertAtTop(&host)?;
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetSize(Vector2 { X: card_w, Y: card_h })?;
         backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
@@ -399,33 +456,96 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
         let fill = c.CreateSpriteShapeWithGeometry(&geom)?;
         fill.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.84).ui())?)?;
         tint.Shapes()?.Append(&fill)?;
+        // The hairline edge, half a pixel inside the outline.
         let bgeom = c.CreateRoundedRectangleGeometry()?;
-        bgeom.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
-        bgeom.SetSize(Vector2 { X: card_w - 1.0, Y: card_h - 1.0 })?;
         bgeom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
+        let edge_off = c.CreateExpressionAnimationWithExpression(windows::core::h!("Vector2(g.Offset.X + 0.5, g.Offset.Y + 0.5)"))?;
+        edge_off.SetReferenceParameter(windows::core::h!("g"), &geom)?;
+        bgeom.StartAnimation(windows::core::h!("Offset"), &edge_off)?;
+        let edge_size = c.CreateExpressionAnimationWithExpression(windows::core::h!("Vector2(g.Size.X - 1, g.Size.Y - 1)"))?;
+        edge_size.SetReferenceParameter(windows::core::h!("g"), &geom)?;
+        bgeom.StartAnimation(windows::core::h!("Size"), &edge_size)?;
         let border = c.CreateSpriteShapeWithGeometry(&bgeom)?;
         border.SetStrokeBrush(&g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, card_h)?)?;
         border.SetStrokeThickness(1.0)?;
         tint.Shapes()?.Append(&border)?;
         card.Children()?.InsertAtTop(&tint)?;
-        let highlight = popup::highlight(g, &card, s)?;
+        // Everything but the bottom row lives here, and follows once the card has opened.
+        let body = c.CreateContainerVisual()?;
+        card.Children()?.InsertAtTop(&body)?;
+        let highlight = popup::highlight(g, &body, s)?;
         root.Children()?.InsertAtTop(&card)?;
+
+        // The bottom row's text: from where the label's text was to its place in the card.
+        let text_at = |r: (f32, f32, f32, f32)| Vector3 { X: (r.0 + (r.2 - row_surf.w) / 2.0).round(), Y: (r.1 + r.3 - row_h + (row_h - row_surf.h) / 2.0).round(), Z: 0.0 };
+        let row_text_v = c.CreateSpriteVisual()?;
+        row_text_v.SetBrush(&row_surf.brush)?;
+        row_text_v.SetSize(Vector2 { X: row_surf.w, Y: row_surf.h })?;
+        card.Children()?.InsertAtTop(&row_text_v)?;
+        let full = (0.0, 0.0, card_w, card_h);
+        if morph {
+            let open = 210.0;
+            let a = c.CreateVector2KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, Vector2 { X: 0.0, Y: 0.0 }, &g.ease)?;
+            a.SetDuration(ms(open))?;
+            geom.StartAnimation(windows::core::h!("Offset"), &a)?;
+            let b = c.CreateVector2KeyFrameAnimation()?;
+            b.InsertKeyFrameWithEasingFunction(1.0, Vector2 { X: card_w, Y: card_h }, &g.ease)?;
+            b.SetDuration(ms(open))?;
+            geom.StartAnimation(windows::core::h!("Size"), &b)?;
+            row_text_v.SetOffset(text_at(start))?;
+            let t = c.CreateVector3KeyFrameAnimation()?;
+            t.InsertKeyFrameWithEasingFunction(1.0, text_at(full), &g.ease)?;
+            t.SetDuration(ms(open))?;
+            row_text_v.StartAnimation(windows::core::h!("Offset"), &t)?;
+            // A window title replacing the app's name: the new text fades in.
+            if text != label {
+                row_text_v.SetOpacity(0.0)?;
+                let f = c.CreateScalarKeyFrameAnimation()?;
+                f.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
+                f.SetDuration(ms(140.0))?;
+                row_text_v.StartAnimation(windows::core::h!("Opacity"), &f)?;
+                if let Some(old) = g.text(label, 12.5 * s, false, 0, Rgba(1.0, 1.0, 1.0, 1.0)) {
+                    let ov = popup::sprite(g, &card, &old, start.0 + (start.2 - old.w) / 2.0, start.1 + (start.3 - old.h) / 2.0)?;
+                    let o = c.CreateScalarKeyFrameAnimation()?;
+                    o.InsertKeyFrameWithEasingFunction(1.0, 0.0, &g.ease)?;
+                    o.SetDuration(ms(90.0))?;
+                    ov.StartAnimation(windows::core::h!("Opacity"), &o)?;
+                }
+            }
+            let sh = c.CreateScalarKeyFrameAnimation()?;
+            sh.InsertKeyFrameWithEasingFunction(1.0, 0.5, &g.ease)?;
+            sh.SetDuration(ms(open))?;
+            shadow.StartAnimation(windows::core::h!("Opacity"), &sh)?;
+            body.SetOpacity(0.0)?;
+            let bf = c.CreateScalarKeyFrameAnimation()?;
+            bf.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
+            bf.SetDuration(ms(130.0))?;
+            bf.SetDelayTime(ms(110.0))?;
+            body.StartAnimation(windows::core::h!("Opacity"), &bf)?;
+        } else {
+            row_text_v.SetOffset(text_at(full))?;
+            geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 })?;
+            geom.SetSize(Vector2 { X: card_w, Y: card_h })?;
+        }
 
         let mut tiles = Vec::new();
         let close_sz = px(22.0);
         for (r, row) in rows.iter().enumerate() {
-            let mut tl = pad + ((inner_w - row_w(row)) / 2.0).round();
+            let mut tl = pad + tiles_x0 + ((inner_w - row_w(row)) / 2.0).round();
             let tt = pad + r as f32 * (tile_h + gap);
             for &i in row {
                 let (win, p) = (&wins[i], &plans[i]);
                 let tw = tile_w(p);
                 let (ix, iy) = (tl + ipad, tt + ipad);
-                // Title, centred under the image (clear of the × on the right).
-                let title = if win.title.is_empty() { app_name.to_string() } else { win.title.clone() };
+                // Several windows: each title centred under its image (clear of the ×).
                 let title_y = iy + img_h;
-                if let Some(l) = g.layout(&title, 12.0 * s, false, 0, (tw - close_sz * 2.0 - px(4.0)).max(px(24.0))) {
-                    if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.92))) {
-                        let _ = popup::sprite(g, &card, &surf, tl + (tw - surf.w) / 2.0, title_y + (title_h - surf.h) / 2.0);
+                if !single {
+                    let title = if win.title.is_empty() { app_name.to_string() } else { win.title.clone() };
+                    if let Some(l) = g.layout(&title, 12.0 * s, false, 0, (tw - close_sz * 2.0 - px(4.0)).max(px(24.0))) {
+                        if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.92))) {
+                            let _ = popup::sprite(g, &body, &surf, tl + (tw - surf.w) / 2.0, title_y + (title_h - surf.h) / 2.0);
+                        }
                     }
                 }
                 match p.thumb.filter(|_| p.live) {
@@ -448,7 +568,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
                     None => {
                         // No live image (minimized without a cached frame, another desktop...):
                         // a faint panel of the same size, saying why.
-                        let _ = popup::solid(g, &card, Rgba(1.0, 1.0, 1.0, 0.05), ix, iy, p.img_w, img_h, px(4.0));
+                        let _ = popup::solid(g, &body, Rgba(1.0, 1.0, 1.0, 0.05), ix, iy, p.img_w, img_h, px(4.0));
                         let note = if win.elsewhere {
                             "On another desktop"
                         } else if win.minimized {
@@ -458,33 +578,30 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
                         };
                         if let Some(l) = g.layout(note, 12.0 * s, false, 0, p.img_w) {
                             if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.45))) {
-                                let _ = popup::sprite(g, &card, &surf, ix + (p.img_w - surf.w) / 2.0, iy + (img_h - surf.h) / 2.0);
+                                let _ = popup::sprite(g, &body, &surf, ix + (p.img_w - surf.w) / 2.0, iy + (img_h - surf.h) / 2.0);
                             }
                         }
                     }
                 }
-                let close = (tl + tw - close_sz - px(3.0), title_y + (title_h - close_sz) / 2.0, tl + tw - px(3.0), title_y + (title_h + close_sz) / 2.0);
-                tiles.push(Tile { hwnd: win.hwnd, thumb: p.thumb, rect: (tl, tt, tl + tw, tt + tile_h), close });
+                // The ×: right of a window's title; with one window, at the end of the bottom row.
+                let (close, rect) = if single {
+                    let cy0 = card_h - row_h + (row_h - close_sz) / 2.0;
+                    ((card_w - close_sz - px(5.0), cy0, card_w - px(5.0), cy0 + close_sz), (px(3.0), px(3.0), card_w - px(3.0), card_h - px(3.0)))
+                } else {
+                    (
+                        (tl + tw - close_sz - px(3.0), title_y + (title_h - close_sz) / 2.0, tl + tw - px(3.0), title_y + (title_h + close_sz) / 2.0),
+                        (tl, tt, tl + tw, tt + tile_h),
+                    )
+                };
+                tiles.push(Tile { hwnd: win.hwnd, thumb: p.thumb, rect, close });
                 tl += tw + gap;
             }
         }
         let close_glyph = match g.text("\u{E711}", 10.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.9)) {
-            Some(surf) => popup::sprite(g, &card, &surf, 0.0, 0.0)?,
+            Some(surf) => popup::sprite(g, &body, &surf, 0.0, 0.0)?,
             None => c.CreateSpriteVisual()?,
         };
         close_glyph.SetOpacity(0.0)?;
-        if fresh {
-            card.SetOpacity(0.0)?;
-            card.SetOffset(Vector3 { X: margin, Y: margin + px(6.0), Z: 0.0 })?;
-            let fade = c.CreateScalarKeyFrameAnimation()?;
-            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
-            fade.SetDuration(crate::gfx::ts(110.0))?;
-            card.StartAnimation(windows::core::h!("Opacity"), &fade)?;
-            let rise = c.CreateVector3KeyFrameAnimation()?;
-            rise.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: margin, Y: margin, Z: 0.0 }, &g.ease)?;
-            rise.SetDuration(crate::gfx::ts(160.0))?;
-            card.StartAnimation(windows::core::h!("Offset"), &rise)?;
-        }
         Ok((tiles, highlight, close_glyph, card))
     })();
 
@@ -511,7 +628,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             (card_h + margin * 2.0) as i32,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        if fresh {
+        if morph {
             SetTimer(Some(hwnd), TIMER_FADE_IN, 16, None);
         }
     }
@@ -531,7 +648,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             peek: None,
             card_visual,
             fade_step: None,
-            fade_in_step: fresh.then_some(0),
+            fade_in_step: morph.then_some(0),
         })
     });
 }
@@ -634,8 +751,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 true
             }
             WM_TIMER if wp.0 == TIMER_FADE_IN => {
-                let step = s.fade_in_step.map(|n| n + 1).unwrap_or(FADE_IN_STEPS).min(FADE_IN_STEPS);
-                let opacity = (255 * step / FADE_IN_STEPS) as u8;
+                // The images wait for the card to open (FADE_IN_DELAY ticks), then fade in.
+                let last = FADE_IN_DELAY + FADE_IN_STEPS;
+                let step = s.fade_in_step.map(|n| n + 1).unwrap_or(last).min(last);
+                let opacity = (255 * step.saturating_sub(FADE_IN_DELAY) / FADE_IN_STEPS) as u8;
                 for t in &s.tiles {
                     if let Some(th) = t.thumb {
                         let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity, ..Default::default() };
@@ -644,7 +763,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
-                if step >= FADE_IN_STEPS {
+                if step >= last {
                     s.fade_in_step = None;
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_FADE_IN);
@@ -655,20 +774,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 true
             }
             WM_TIMER if wp.0 == TIMER_FADE_OUT => {
-                let step = s.fade_step.map(|n| n + 1).unwrap_or(FADE_STEPS);
-                s.fade_step = Some(step);
-                let opacity = (255 * FADE_STEPS.saturating_sub(step) / FADE_STEPS) as u8;
-                for t in &s.tiles {
-                    if let Some(th) = t.thumb {
-                        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity, ..Default::default() };
-                        unsafe {
-                            let _ = DwmUpdateThumbnailProperties(th, &props);
-                        }
-                    }
-                }
-                if step >= FADE_STEPS {
-                    after = After::Gone;
-                }
+                // The card's fade is over.
+                after = After::Gone;
                 true
             }
             WM_TIMER if wp.0 == TIMER_PEEK => {

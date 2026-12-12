@@ -111,10 +111,23 @@ pub struct Scene {
     surfaces: HashMap<String, Option<Surface>>,
     dying: Vec<(ContainerVisual, Instant)>,
     _ov_target: DesktopWindowTarget,
-    label: SpriteVisual,
+    /// The hover label: a small card like the pop-ups (blurred backdrop, tint, hairline
+    /// edge) with the text on it, so a preview can grow out of it seamlessly.
+    label: ContainerVisual,
+    label_geom: CompositionRoundedRectangleGeometry,
+    label_edge_geom: CompositionRoundedRectangleGeometry,
+    label_edge: CompositionLinearGradientBrush,
+    label_backdrop: SpriteVisual,
+    label_tint: ShapeVisual,
+    label_text_sprite: SpriteVisual,
     label_text: String,
     pub label_shown: bool,
     band_h: f32,
+}
+
+/// A hover label's card size for text `tw`×`th` (the preview's label row uses the same).
+pub fn label_size(tw: f32, th: f32, scale: f32) -> (f32, f32) {
+    ((tw + 2.0 * (12.0 * scale).round()).round(), (th + 12.0 * scale).round())
 }
 
 fn enable_backdrop(hwnd: HWND) {
@@ -212,8 +225,29 @@ impl Scene {
         implicit.Insert(h!("Offset"), &glide)?;
 
         let (ov_target, ov_root) = g.target(overlay)?;
-        let label = c.CreateSpriteVisual()?;
+        let label = c.CreateContainerVisual()?;
         label.SetOpacity(0.0)?;
+        let label_geom = c.CreateRoundedRectangleGeometry()?;
+        label_geom.SetCornerRadius(Vector2 { X: 8.0 * scale, Y: 8.0 * scale })?;
+        let label_backdrop = c.CreateSpriteVisual()?;
+        label_backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+        label_backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&label_geom)?)?;
+        label.Children()?.InsertAtTop(&label_backdrop)?;
+        let label_tint = c.CreateShapeVisual()?;
+        let fill = c.CreateSpriteShapeWithGeometry(&label_geom)?;
+        fill.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.84).ui())?)?;
+        label_tint.Shapes()?.Append(&fill)?;
+        let label_edge_geom = c.CreateRoundedRectangleGeometry()?;
+        label_edge_geom.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+        label_edge_geom.SetCornerRadius(Vector2 { X: 8.0 * scale - 0.5, Y: 8.0 * scale - 0.5 })?;
+        let label_edge = g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, 30.0 * scale)?;
+        let stroke = c.CreateSpriteShapeWithGeometry(&label_edge_geom)?;
+        stroke.SetStrokeBrush(&label_edge)?;
+        stroke.SetStrokeThickness(1.0)?;
+        label_tint.Shapes()?.Append(&stroke)?;
+        label.Children()?.InsertAtTop(&label_tint)?;
+        let label_text_sprite = c.CreateSpriteVisual()?;
+        label.Children()?.InsertAtTop(&label_text_sprite)?;
         ov_root.Children()?.InsertAtTop(&label)?;
 
         Ok(Scene {
@@ -242,6 +276,12 @@ impl Scene {
             dying: Vec::new(),
             _ov_target: ov_target,
             label,
+            label_geom,
+            label_edge_geom,
+            label_edge,
+            label_backdrop,
+            label_tint,
+            label_text_sprite,
             label_text: String::new(),
             label_shown: false,
             band_h,
@@ -843,19 +883,18 @@ impl Scene {
             };
             let s = self.scale;
             if text != self.label_text {
-                let l = self.g.layout(text, 12.5 * s, false, 0, 520.0 * s);
-                if let Some(l) = l {
-                    let pad = (10.0 * s).round();
-                    let w = l.w + pad * 2.0;
-                    let hh = (l.h + 10.0 * s).round();
-                    if let Some(surf) = self.g.surface(w, hh, |dc| {
-                        Gfx::fill_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(0.11, 0.11, 0.13, 0.94));
-                        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(1.0, 1.0, 1.0, crate::gfx::EDGE_FLAT), 1.0);
-                        Gfx::draw_layout(dc, &l, pad, ((hh - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 1.0));
-                    }) {
-                        self.label.SetBrush(&surf.brush)?;
-                        self.label.SetSize(Vector2 { X: surf.w, Y: surf.h })?;
-                    }
+                if let Some(t) = self.g.text(text, 12.5 * s, false, 0, Rgba(1.0, 1.0, 1.0, 1.0)) {
+                    let (w, hh) = label_size(t.w, t.h, s);
+                    let size = Vector2 { X: w, Y: hh };
+                    self.label.SetSize(size)?;
+                    self.label_geom.SetSize(size)?;
+                    self.label_edge_geom.SetSize(Vector2 { X: w - 1.0, Y: hh - 1.0 })?;
+                    self.label_edge.SetEndPoint(Vector2 { X: 0.0, Y: hh })?;
+                    self.label_backdrop.SetSize(size)?;
+                    self.label_tint.SetSize(size)?;
+                    self.label_text_sprite.SetBrush(&t.brush)?;
+                    self.label_text_sprite.SetSize(Vector2 { X: t.w, Y: t.h })?;
+                    self.label_text_sprite.SetOffset(Vector3 { X: ((w - t.w) / 2.0).round(), Y: ((hh - t.h) / 2.0).round(), Z: 0.0 })?;
                 }
                 self.label_text = text.to_string();
             }
@@ -873,6 +912,25 @@ impl Scene {
             Ok(true)
         })();
         r.unwrap_or(false)
+    }
+
+    /// Where the hover label is (in the overlay band's coordinates) and what it says, while
+    /// it's showing: a preview grows out of exactly that.
+    pub fn label_now(&self) -> Option<((f32, f32, f32, f32), String)> {
+        if !self.label_shown {
+            return None;
+        }
+        let (o, sz) = (self.label.Offset().ok()?, self.label.Size().ok()?);
+        Some(((o.X, o.Y, o.X + sz.X, o.Y + sz.Y), self.label_text.clone()))
+    }
+
+    /// Takes the label away at once: a preview just took its place, looking the same.
+    pub fn drop_label(&mut self) {
+        if self.label_shown {
+            let _ = self.label.StopAnimation(h!("Opacity"));
+            let _ = self.label.SetOpacity(0.0);
+            self.label_shown = false;
+        }
     }
 
     /// Drops faded-out items from the tree.
