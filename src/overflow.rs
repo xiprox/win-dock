@@ -18,6 +18,8 @@ use crate::tray::{TrayIcon, TrayMouse};
 use crate::util::{get_x_lparam, get_y_lparam};
 
 const TIMER_TIP: usize = 7;
+/// After forwarding a click, close the pop-up if the app hasn't taken focus by then.
+const TIMER_CLOSE: usize = 8;
 
 pub struct Choice {
     pub index: usize,
@@ -310,13 +312,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 let (l, t, r, b) = s.card.rect;
                 match cell_at(s, x, y) {
-                    Some(i) => {
+                    Some(i) if ctrl && mouse == TrayMouse::Right => {
+                        // Ctrl+right-click: the dock offers "Show in the dock".
                         s.result = Some(Choice { index: i, mouse, ctrl, to_dock: false });
                         s.done = true;
+                    }
+                    Some(i) => {
+                        // Forward the click while we're still the active window: the app
+                        // takes focus for its menu, and we close when we lose it. Closing
+                        // first made Windows re-activate the previous app just as the menu
+                        // opened, and menus close the moment they lose focus.
+                        show_tip(s, None);
+                        crate::tray::send_mouse(s.keys[i], mouse, cursor());
+                        unsafe { SetTimer(Some(hwnd), TIMER_CLOSE, 700, None) };
                     }
                     None if !(x >= l && x < r && y >= t && y < b) => s.done = true,
                     None => {}
                 }
+                true
+            }
+            WM_TIMER if wp.0 == TIMER_CLOSE => {
+                s.done = true;
                 true
             }
             WM_KEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_ESCAPE => {

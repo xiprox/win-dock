@@ -568,12 +568,11 @@ fn perform(hwnd: HWND, action: Action) {
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
                 }
+                // (Plain clicks are forwarded by the pop-up itself, before it closes.)
                 if c.to_dock {
                     with_dock(|d| d.set_promoted(icon.key, true));
                 } else if c.ctrl && c.mouse == TrayMouse::Right {
                     perform(hwnd, Action::TrayPlacement(icon.key, false, cursor));
-                } else {
-                    tray::send_mouse(icon.key, c.mouse, cursor);
                 }
             }
         }
