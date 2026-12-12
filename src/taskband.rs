@@ -475,5 +475,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         changed(notify);
         return LRESULT(result as isize);
     }
+    // ITaskbarList::AddTab and DeleteTab send the taskband "SHELLHOOK" with
+    // HSHELL_WINDOWCREATED / HSHELL_WINDOWDESTROYED (measured): DeleteTab marks the window
+    // "ITaskList_Deleted" itself (winlist.rs skips those) and AddTab clears it, so the dock
+    // only needs to look at its windows again. Explorer's taskband hears of it too.
+    static SHELLHOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut shellhook = SHELLHOOK.load(std::sync::atomic::Ordering::Relaxed);
+    if shellhook == 0 {
+        shellhook = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+        SHELLHOOK.store(shellhook, std::sync::atomic::Ordering::Relaxed);
+    }
+    if msg == shellhook && msg != 0 {
+        let notify = BAND.with(|b| b.try_borrow().ok().and_then(|b| b.as_ref().map(|b| b.notify)));
+        let target = crate::tray::explorer_taskband();
+        unsafe {
+            if let Some(n) = notify {
+                let _ = PostMessageW(Some(n), msg, wp, lp);
+            }
+            if !target.is_invalid() && target != hwnd {
+                let _ = PostMessageW(Some(target), msg, wp, lp);
+            }
+        }
+        log!("taskband: {} on {:x}", match wp.0 { 1 => "AddTab", 2 => "DeleteTab", _ => "shell hook" }, lp.0);
+        return LRESULT(0);
+    }
+    // Anything else aimed at the taskband (registered messages, say): logged once each.
+    if msg >= 0xC000 {
+        let new = BAND.with(|b| b.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|b| b.logged.insert(msg))).unwrap_or(false));
+        if new {
+            let mut name = [0u16; 128];
+            let n = unsafe { windows::Win32::System::DataExchange::GetClipboardFormatNameW(msg, &mut name) };
+            log!("taskband: message {msg:#x} '{}' wp={:x} lp={:x}", String::from_utf16_lossy(&name[..n.max(0) as usize]), wp.0, lp.0);
+        }
+    }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
