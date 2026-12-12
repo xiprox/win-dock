@@ -74,6 +74,9 @@ const RELAY_BASE: u32 = WM_APP + 0x1000;
 struct ExplorerHook {
     /// Explorer's taskband, carrying our "WinDockSink" property.
     band: HWND,
+    /// Explorer's Shell_TrayWnd (same thread), carrying "WinDockTraySink": notify calls that
+    /// reach it while explorer holds the tray come to ours too.
+    tray: HWND,
     hooks: Vec<HHOOK>,
 }
 
@@ -153,8 +156,20 @@ pub fn hook_explorer() {
             return;
         }
         let _ = SetPropW(band, w!("WinDockSink"), Some(HANDLE(sink.0)));
-        log!("taskband: hooked explorer's taskband {:x} (thread {tid}) for apps that found it", band.0 as usize);
-        HOOK.with(|h| *h.borrow_mut() = Some(ExplorerHook { band, hooks }));
+        let explorer_tray = crate::tray::explorer_tray();
+        let mut tray = HWND::default();
+        if let Some(ours) = crate::tray::our_hwnd() {
+            if !explorer_tray.is_invalid() && GetWindowThreadProcessId(explorer_tray, None) == tid {
+                let _ = SetPropW(explorer_tray, w!("WinDockTraySink"), Some(HANDLE(ours.0)));
+                tray = explorer_tray;
+            }
+        }
+        log!(
+            "taskband: hooked explorer's taskband {:x} (thread {tid}) for apps that found it{}",
+            band.0 as usize,
+            if tray.is_invalid() { "" } else { ", and its tray" }
+        );
+        HOOK.with(|h| *h.borrow_mut() = Some(ExplorerHook { band, tray, hooks }));
     }
 }
 
@@ -166,6 +181,9 @@ fn unhook_explorer() {
         }
         if IsWindow(Some(h.band)).as_bool() {
             let _ = RemovePropW(h.band, w!("WinDockSink"));
+        }
+        if !h.tray.is_invalid() && IsWindow(Some(h.tray)).as_bool() {
+            let _ = RemovePropW(h.tray, w!("WinDockTraySink"));
         }
     }
 }

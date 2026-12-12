@@ -176,7 +176,7 @@ fn find_explorer_tray(ours: HWND) -> HWND {
     }
 }
 
-fn explorer_tray() -> HWND {
+pub fn explorer_tray() -> HWND {
     TRAY.with(|t| {
         // try_borrow: this also runs from the panic hook's taskbar restore, possibly while
         // the tray state is borrowed.
@@ -706,6 +706,64 @@ fn handle_icon_rect(cds: &COPYDATASTRUCT) -> isize {
     }
 }
 
+static AUTOHIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the dock auto-hides, for apps that ask the taskbar (ABM_GETSTATE).
+pub fn set_autohide(on: bool) {
+    AUTOHIDE.store(on, Ordering::Relaxed);
+}
+
+/// ABM_GETSTATE: the taskbar is always on top, and hides when the dock does.
+fn appbar_state() -> u32 {
+    const ABS_AUTOHIDE: u32 = 1;
+    const ABS_ALWAYSONTOP: u32 = 2;
+    ABS_ALWAYSONTOP | if AUTOHIDE.load(Ordering::Relaxed) { ABS_AUTOHIDE } else { 0 }
+}
+
+/// ABM_GETTASKBARPOS: the dock's band, along the bottom edge. The caller's APPBARDATA comes
+/// as shared memory, which we fill in as explorer would (uEdge at 12, rc at 16). The message
+/// (APPBARMSGDATAV3, 64 bytes, every field padded to 8) has dwMessage at 40, the memory's
+/// handle at 48 and the caller's process id at 56.
+fn answer_taskbar_pos(ours: HWND, cds: &COPYDATASTRUCT) -> Option<LRESULT> {
+    if cds.cbData < 60 || cds.lpData.is_null() {
+        return None;
+    }
+    let data = cds.lpData as *const u8;
+    let (shared, pid) = unsafe { (std::ptr::read_unaligned(data.add(48) as *const u32), std::ptr::read_unaligned(data.add(56) as *const u32)) };
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(ours, &mut rect).ok()?;
+        let p = SHLockShared(HANDLE(shared as usize as _), pid) as *mut u8;
+        if p.is_null() {
+            return None;
+        }
+        std::ptr::write_unaligned(p.add(12) as *mut u32, ABE_BOTTOM);
+        std::ptr::write_unaligned(p.add(16) as *mut RECT, rect);
+        let _ = SHUnlockShared(p as _);
+    }
+    Some(LRESULT(1))
+}
+
+/// dwData of a Shell_NotifyIcon call that reached explorer's tray, passed on to ours by the
+/// explorer hook (hook/lib.rs) while explorer held the tray.
+const RELAYED_NOTIFY: usize = 0x5D0C_0001;
+
+/// FNV-1a over a WM_COPYDATA's dwData and bytes, never 0; hook/lib.rs computes the same, to
+/// leave alone what we forward to explorer ourselves.
+fn payload_hash(cds: &COPYDATASTRUCT) -> isize {
+    let bytes: &[u8] = if cds.lpData.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) } };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in (cds.dwData as u64).to_le_bytes().iter().chain(bytes) {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    (h | 1) as isize
+}
+
+/// Our Shell_TrayWnd.
+pub fn our_hwnd() -> Option<HWND> {
+    TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)))
+}
+
 /// Passes a message on to explorer's taskbar, synchronously if it was sent to us.
 fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let target = explorer_tray();
@@ -714,8 +772,16 @@ fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     unsafe {
         if InSendMessage().as_bool() || msg == WM_COPYDATA {
+            // The explorer hook relays notify calls explorer gets; this one is ours.
+            let ours = (msg == WM_COPYDATA).then(|| payload_hash(&*(lp.0 as *const COPYDATASTRUCT)));
+            if let Some(h) = ours {
+                let _ = SetPropW(target, w!("WinDockFwd"), Some(HANDLE(h as _)));
+            }
             let mut result = 0usize;
             SendMessageTimeoutW(target, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, Some(&mut result));
+            if ours.is_some() {
+                let _ = RemovePropW(target, w!("WinDockFwd"));
+            }
             LRESULT(result as isize)
         } else {
             let _ = PostMessageW(Some(target), msg, wp, lp);
@@ -735,17 +801,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     LRESULT(ok as isize)
                 }
                 3 => LRESULT(handle_icon_rect(cds)),
+                RELAYED_NOTIFY => {
+                    // Explorer has it already: just take it in.
+                    let notify = COPYDATASTRUCT { dwData: 1, cbData: cds.cbData, lpData: cds.lpData };
+                    let ok = handle_notify(&notify);
+                    log!("tray: notify call relayed from explorer's tray ({})", if ok { "taken" } else { "not taken" });
+                    LRESULT(ok as isize)
+                }
                 0 => {
-                    // Other apps' appbar calls. QUERYPOS (2), SETPOS (3) and GETTASKBARPOS (5)
-                    // carry a shared-memory handle explorer may not be able to open via us:
-                    // log them, to see whether that bites anyone.
+                    // Other apps' appbar calls. Where the taskbar is and whether it hides are
+                    // the dock's to answer (explorer would describe its own hidden 48 px bar,
+                    // which it keeps on auto-hide); the rest (appbars registering, moving)
+                    // is explorer's business.
                     let abm = if cds.cbData >= 44 && !cds.lpData.is_null() {
                         unsafe { std::ptr::read_unaligned((cds.lpData as *const u8).add(40) as *const u32) }
                     } else {
                         u32::MAX
                     };
+                    // Which appbar calls come our way: logged once each.
+                    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if abm < 32 && SEEN.fetch_or(1 << abm, Ordering::Relaxed) & (1 << abm) == 0 {
+                        log!("tray: first appbar message {abm} ({} bytes)", cds.cbData);
+                    }
+                    match abm {
+                        ABM_GETSTATE => return LRESULT(appbar_state() as isize),
+                        ABM_GETTASKBARPOS => {
+                            if let Some(r) = answer_taskbar_pos(hwnd, cds) {
+                                return r;
+                            }
+                        }
+                        _ => {}
+                    }
                     let r = forward(msg, wp, lp);
-                    if matches!(abm, 2 | 3 | 5) {
+                    if matches!(abm, 2 | 3) {
                         crate::log!("tray: forwarded appbar message {abm} ({} bytes) -> {}", cds.cbData, r.0);
                     }
                     r

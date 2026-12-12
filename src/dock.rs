@@ -1086,6 +1086,7 @@ impl Dock {
         }
         self.place_window();
         tray::set_host_rect(self.bar_screen_rect());
+        tray::set_autohide(self.settings.autohide);
         log!(
             "dock: {}, work area bottom {}",
             if self.appbar { format!("reserving {} px", self.reserve_h()) } else { "reserving nothing (auto-hide)".into() },
