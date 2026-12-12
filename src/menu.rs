@@ -45,7 +45,7 @@ thread_local! {
 }
 
 pub fn is_open() -> bool {
-    MENU.with(|m| m.try_borrow().map(|m| m.is_some()).unwrap_or(true)) || crate::overflow::is_open() || crate::mixer::is_open()
+    MENU.with(|m| m.try_borrow().map(|m| m.is_some()).unwrap_or(true)) || crate::overflow::is_open() || crate::mixer::is_open() || crate::calendar::is_open()
 }
 
 /// Closes whatever pop-up is open, without a selection (e.g. the dock was clicked).
@@ -59,6 +59,7 @@ pub fn close() {
     });
     crate::overflow::close();
     crate::mixer::close();
+    crate::calendar::close();
 }
 
 /// Shows a menu whose bottom edge sits centred on `anchor` (screen coordinates).

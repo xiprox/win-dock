@@ -112,7 +112,7 @@ pub fn close() {
 }
 
 /// The slider accent: Windows' AccentLight2 (what dark-theme Fluent controls use).
-fn accent() -> Rgba {
+pub(crate) fn accent() -> Rgba {
     let c = UISettings::new().and_then(|u| u.GetColorValue(UIColorType::AccentLight2));
     match c {
         Ok(c) => Rgba(c.R as f32 / 255.0, c.G as f32 / 255.0, c.B as f32 / 255.0, 1.0),

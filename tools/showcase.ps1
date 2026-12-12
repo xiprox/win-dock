@@ -42,7 +42,7 @@ public static class Showcase {
             if (!IsWindowVisible(h)) return true;
             var c = new StringBuilder(64); GetClassNameW(h, c, 64);
             var n = c.ToString();
-            if (n == "WinDockMenu" || n == "WinDockMixer" || n == "WinDockOverflow") found = true;
+            if (n == "WinDockMenu" || n == "WinDockMixer" || n == "WinDockOverflow" || n == "WinDockCalendar") found = true;
             return true;
         }, IntPtr.Zero);
         return found;

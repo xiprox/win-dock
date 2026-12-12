@@ -20,9 +20,13 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 - **A volume mixer.**
   Click the volume icon for a slider per app playing sound, and one for everything.
   Click an app's icon in the mixer to mute it.
-- **Start, the clock, and Quick Settings.**
+- **A calendar.**
+  Click the clock for a month view right above it, in your locale's language and first day of the week.
+  Scroll or use the arrows to change months, and click the date at the top to come back to today.
+  Windows' notifications are in the clock's right-click menu.
+- **Start and Quick Settings.**
   Start opens Windows' Start menu, and right-clicking it opens system tools, power options, and the dock's own options.
-  The clock opens Windows' notifications and calendar, and the network icon opens Quick Settings.
+  The network icon opens Windows' Quick Settings.
 - **Staying out of the way.**
   Auto-hide slides the dock off the screen until the cursor reaches the bottom edge under it.
   Drag the dock's top edge to resize it, or lock its size from the right-click menu.
@@ -61,13 +65,14 @@ These flags are for a terminal:
 | `--no-tray` | Leaves the notification area to explorer |
 | `--list` | Prints every top-level window and why it is or isn't in the dock |
 | `--pins` | Prints the pins, after syncing them with the taskbar's |
-| `--poke <pop-up>` | Opens `menu`, `mixer`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
+| `--poke <pop-up>` | Opens `menu`, `mixer`, `calendar`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
 | `--showcase <words>` | Leaves apps, tray icons, and mixer rows whose name or program path contains one of the comma-separated words out of the running dock, for screenshots; without words it brings them back |
 
 ## Known limits
 
 - The dock lives on the primary monitor only.
 - Start, Quick Settings, and the notification center are Windows' own, so they open where Windows puts them, and Start doesn't move up when the dock is taller than the taskbar.
+- The calendar shows the month only, without your events.
 - On Windows 11 before 24H2, starting `win-dock.exe` from Explorer also opens a console window.
 - It's a prototype: expect rough edges.
 

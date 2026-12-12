@@ -220,6 +220,7 @@ enum Action {
     TrayPlacement(IconKey, bool, POINT),
     Overflow(POINT),
     Mixer(POINT),
+    Calendar(POINT),
     Run(fn()),
 }
 
@@ -668,7 +669,7 @@ fn note_closed(tag: u8, anchor_x: i32) {
 
 /// Runs an action outside the DOCK borrow: menus and ShellExecute pump messages.
 fn perform(hwnd: HWND, action: Action) {
-    if matches!(action, Action::Menu(..) | Action::Overflow(_) | Action::Mixer(_) | Action::TrayPlacement(..)) {
+    if matches!(action, Action::Menu(..) | Action::Overflow(_) | Action::Mixer(_) | Action::Calendar(_) | Action::TrayPlacement(..)) {
         crate::preview::hide();
     }
     match action {
@@ -725,6 +726,21 @@ fn perform(hwnd: HWND, action: Action) {
             crate::mixer::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
             note_closed(2, anchor.x);
             with_dock(|d| d.redraw());
+        }
+        Action::Calendar(anchor) => {
+            if reopen_blocked(4, anchor.x) {
+                return;
+            }
+            let Some((mut g, scale, mon)) = with_dock(|d| {
+                d.hover = None;
+                d.update_hover(None);
+                (d.scene.g.clone(), d.scale, d.mon)
+            }) else {
+                return;
+            };
+            let gap = (6.0 * scale).round() as i32;
+            crate::calendar::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
+            note_closed(4, anchor.x);
         }
         Action::TrayPlacement(key, in_dock, pt) => {
             let text = if in_dock { "Move to the overflow" } else { "Show in the dock" };
@@ -918,7 +934,7 @@ impl Dock {
                 return false;
             }
             let cls = class_name(fg);
-            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinDock" | "WinDockMenu" | "WinDockOverflow" | "WinDockMixer") {
+            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinDock" | "WinDockMenu" | "WinDockOverflow" | "WinDockMixer" | "WinDockCalendar") {
                 return false;
             }
             let style = GetWindowLongW(fg, GWL_STYLE) as u32;
@@ -2064,10 +2080,10 @@ impl Dock {
                 ],
                 anchor,
             ),
-            (Kind::Clock, WM_LBUTTONUP) => Action::Run(status::open_notification_center),
+            (Kind::Clock, WM_LBUTTONUP) => Action::Calendar(anchor),
             (Kind::Clock, WM_RBUTTONUP) => Action::Menu(
                 vec![
-                    entry("Notifications and calendar", Cmd::Run(status::open_notification_center)),
+                    entry("Notifications  (Win+N)", Cmd::Run(status::open_notification_center)),
                     entry("Date and time settings", Cmd::Launch("ms-settings:dateandtime".into())),
                 ],
                 anchor,
@@ -2646,6 +2662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         1 => find(&Kind::Overflow).map(Action::Overflow),
                         2 => find(&Kind::Volume).map(Action::Mixer),
                         3 => find(&Kind::Start).map(|a| Action::Menu(d.start_menu(), a)),
+                        7 => find(&Kind::Clock).map(Action::Calendar),
                         _ => None,
                     }
                 })
