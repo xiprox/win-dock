@@ -7,14 +7,18 @@
 //!
 //! The message numbers come from ManagedShell (RetroBar's shell library), which handles
 //! the same calls; messages we don't know yet are logged once each, to learn the rest.
+//!
+//! Apps that started before the dock found explorer's taskband instead, and keep sending
+//! there while it exists. For those, a small DLL (hook/lib.rs) hooks the thread of explorer's
+//! taskband and passes the same messages on to this window, as RELAY_BASE + n.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, s, w};
 
 use crate::log;
 
@@ -41,11 +45,129 @@ struct Band {
     /// Our own copies of the apps' overlay icons, per window.
     overlays: HashMap<isize, HICON>,
     progress: HashMap<isize, Progress>,
+    /// The last lParam of each message we show, per (message, window): what we pass on to
+    /// explorer comes back through the hook, and is dropped here.
+    sources: HashMap<(u32, isize), isize>,
     logged: HashSet<u32>,
 }
 
 thread_local! {
     static BAND: RefCell<Option<Band>> = const { RefCell::new(None) };
+    static HOOK: RefCell<Option<ExplorerHook>> = const { RefCell::new(None) };
+    static HOOK_MODULE: RefCell<Option<HMODULE>> = const { RefCell::new(None) };
+}
+
+// ---- Apps that found explorer's taskband -------------------------------------------------
+//
+// ITaskbarList::HrInit looks the taskband up once and keeps it while that window lives, and
+// explorer's (hidden) taskband lives as long as explorer. So an app started before the dock
+// (Discord at sign-in, say) sends its badges there for good, and so does anything started
+// while the dock wasn't running. hook/lib.rs, built into win_dock_hook.dll by build.rs, runs
+// in that thread of explorer and sends those messages on to the window named by explorer's
+// taskband's "WinDockSink" property: ours.
+
+static HOOK_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/win_dock_hook.dll"));
+
+/// WM_USER + n relayed from explorer's taskband arrives as RELAY_BASE + n (hook/lib.rs).
+const RELAY_BASE: u32 = WM_APP + 0x1000;
+
+struct ExplorerHook {
+    /// Explorer's taskband, carrying our "WinDockSink" property.
+    band: HWND,
+    hooks: Vec<HHOOK>,
+}
+
+/// The hook DLL, written next to the dock's other state and loaded. The file name carries a
+/// hash of its bytes: explorer keeps a DLL it loaded until it next runs a hook, so a rebuilt
+/// one can't overwrite it.
+fn hook_module() -> Option<HMODULE> {
+    use std::os::windows::ffi::OsStrExt;
+    HOOK_MODULE.with(|m| {
+        if let Some(h) = *m.borrow() {
+            return Some(h);
+        }
+        let hash = HOOK_DLL.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        let dir = crate::util::state_dir().join("hook");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("win-dock-hook-{hash:016x}.dll"));
+        if std::fs::metadata(&path).map(|md| md.len()).ok() != Some(HOOK_DLL.len() as u64) {
+            let tmp = path.with_extension("tmp");
+            if let Err(e) = std::fs::write(&tmp, HOOK_DLL).and_then(|_| std::fs::rename(&tmp, &path)) {
+                log!("taskband: couldn't write the explorer hook: {e}");
+                return None;
+            }
+        }
+        // Older builds' copies, unless explorer still has one loaded.
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.path() != path {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        match unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
+            Ok(h) => {
+                *m.borrow_mut() = Some(h);
+                Some(h)
+            }
+            Err(e) => {
+                log!("taskband: couldn't load the explorer hook: {e}");
+                None
+            }
+        }
+    })
+}
+
+/// Hooks the thread of explorer's taskband, or again after explorer restarted. Does nothing
+/// while the hook is in place.
+pub fn hook_explorer() {
+    let Some(sink) = BAND.with(|b| b.try_borrow().ok()?.as_ref().map(|b| b.hwnd)) else { return };
+    let band = crate::tray::explorer_taskband();
+    let current = HOOK.with(|h| h.borrow().as_ref().map(|h| h.band));
+    if current == Some(band) && !band.is_invalid() {
+        return;
+    }
+    unhook_explorer();
+    if band.is_invalid() {
+        return;
+    }
+    unsafe {
+        let tid = GetWindowThreadProcessId(band, None);
+        if tid == 0 {
+            return;
+        }
+        let Some(module) = hook_module() else { return };
+        type HookFn = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+        let mut hooks = Vec::new();
+        for (id, name) in [(WH_CALLWNDPROC, s!("call_wnd_proc")), (WH_GETMESSAGE, s!("get_msg_proc"))] {
+            let Some(f) = GetProcAddress(module, name) else {
+                log!("taskband: the explorer hook has no {}", name.display());
+                continue;
+            };
+            let f: HookFn = std::mem::transmute(f);
+            match SetWindowsHookExW(id, Some(f), Some(module.into()), tid) {
+                Ok(h) => hooks.push(h),
+                Err(e) => log!("taskband: couldn't hook explorer's taskband ({}): {e}", name.display()),
+            }
+        }
+        if hooks.is_empty() {
+            return;
+        }
+        let _ = SetPropW(band, w!("WinDockSink"), Some(HANDLE(sink.0)));
+        log!("taskband: hooked explorer's taskband {:x} (thread {tid}) for apps that found it", band.0 as usize);
+        HOOK.with(|h| *h.borrow_mut() = Some(ExplorerHook { band, hooks }));
+    }
+}
+
+fn unhook_explorer() {
+    let Some(h) = HOOK.with(|h| h.borrow_mut().take()) else { return };
+    unsafe {
+        for hook in h.hooks {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        if IsWindow(Some(h.band)).as_bool() {
+            let _ = RemovePropW(h.band, w!("WinDockSink"));
+        }
+    }
 }
 
 // ---- Badges kept across dock restarts ----------------------------------------------------
@@ -170,14 +292,19 @@ pub fn start(notify: HWND) -> Option<HWND> {
         };
         RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MSTaskSwWClass"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None).ok()?;
+        // Relayed from explorer (an elevated dock would drop them otherwise).
+        for n in [SET_PROGRESS_VALUE, SET_PROGRESS_STATE, SET_OVERLAY_ICON] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, RELAY_BASE + n, MSGFLT_ALLOW, None);
+        }
         let overlays = load_overlays();
-        BAND.with(|b| *b.borrow_mut() = Some(Band { hwnd, notify, overlays, progress: HashMap::new(), logged: HashSet::new() }));
+        BAND.with(|b| *b.borrow_mut() = Some(Band { hwnd, notify, overlays, progress: HashMap::new(), sources: HashMap::new(), logged: HashSet::new() }));
         log!("taskband: our taskband window is {:x}", hwnd.0 as usize);
         Some(hwnd)
     }
 }
 
 pub fn stop() {
+    unhook_explorer();
     let band = BAND.with(|b| b.borrow_mut().take());
     if let Some(b) = band {
         unsafe {
@@ -216,11 +343,26 @@ pub fn prune_dead() {
             keep
         });
         b.progress.retain(|k, _| alive(k));
+        b.sources.retain(|(_, k), _| alive(k));
     });
 }
 
-/// Takes in one ITaskbarList message. Returns whether the dock should redraw.
-fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM) -> bool {
+/// Takes in one ITaskbarList message, sent to us or (`relayed`) to explorer's taskband.
+/// Returns whether the dock should redraw.
+fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM, relayed: bool) -> bool {
+    if matches!(n, SET_OVERLAY_ICON | SET_PROGRESS_STATE | SET_PROGRESS_VALUE) {
+        let key = (n, wp.0 as isize);
+        if relayed {
+            // What we pass on to explorer comes back through the hook: the same value, or
+            // for a posted overlay our own copy of the icon.
+            let our_copy = n == SET_OVERLAY_ICON && b.overlays.get(&key.1).is_some_and(|h| h.0 as isize == lp.0);
+            if our_copy || b.sources.get(&key) == Some(&lp.0) {
+                return false;
+            }
+        }
+        b.sources.insert(key, lp.0);
+    }
+    let via = if relayed { " (via explorer)" } else { "" };
     match n {
         SET_OVERLAY_ICON => {
             let win = wp.0 as isize;
@@ -242,7 +384,7 @@ fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     let _ = DestroyIcon(o);
                 }
             }
-            log!("taskband: overlay {} on {win:x}", if copy.is_some() { "set" } else { "cleared" });
+            log!("taskband: overlay {} on {win:x}{via}", if copy.is_some() { "set" } else { "cleared" });
             true
         }
         SET_PROGRESS_STATE => {
@@ -254,7 +396,7 @@ fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 let p = b.progress.entry(win).or_insert(Progress { state, value: 0 });
                 p.state = state;
             }
-            log!("taskband: progress state {state} on {win:x}");
+            log!("taskband: progress state {state} on {win:x}{via}");
             true
         }
         SET_PROGRESS_VALUE => {
@@ -273,12 +415,31 @@ fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM) -> bool {
     }
 }
 
+fn changed(notify: Option<HWND>) {
+    if let Some(n) = notify {
+        if !n.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(n), WM_APP_TASKBAND_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if (RELAY_BASE..RELAY_BASE + 0x200).contains(&msg) {
+        // From explorer's taskband, through the hook: shown, not passed on (explorer has it).
+        changed(BAND.with(|b| {
+            let Ok(mut b) = b.try_borrow_mut() else { return None };
+            let b = b.as_mut()?;
+            record(b, msg - RELAY_BASE, wp, lp, true).then_some(b.notify)
+        }));
+        return LRESULT(0);
+    }
     if (WM_USER..WM_USER + 0x200).contains(&msg) {
         let notify = BAND.with(|b| {
             let Ok(mut b) = b.try_borrow_mut() else { return None };
             let b = b.as_mut()?;
-            record(b, msg - WM_USER, wp, lp).then_some(b.notify)
+            record(b, msg - WM_USER, wp, lp, false).then_some(b.notify)
         });
         // Explorer's taskband gets everything too. A posted overlay goes on with our copy
         // of the icon (the caller's may be gone by the time explorer reads it).
@@ -294,13 +455,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
-        if let Some(n) = notify {
-            if !n.is_invalid() {
-                unsafe {
-                    let _ = PostMessageW(Some(n), WM_APP_TASKBAND_CHANGED, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
+        changed(notify);
         return LRESULT(result as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }

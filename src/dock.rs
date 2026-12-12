@@ -425,6 +425,8 @@ pub fn run(opts: Options) {
             // ITaskbarList calls (badges, progress) come to us too, and go on to explorer.
             if let Some(band) = crate::taskband::start(hwnd) {
                 tray::set_taskband(band);
+                // And from apps that found explorer's taskband before we were here.
+                crate::taskband::hook_explorer();
                 SetTimer(Some(hwnd), TIMER_BUTTONS_CREATED, 2500, None);
             }
         }
@@ -2407,6 +2409,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_SLOW => {
                     let pruned = tray::prune_dead();
+                    // Again after explorer restarted.
+                    crate::taskband::hook_explorer();
                     with_dock(|d| {
                         if HIDING_TASKBAR.load(Ordering::SeqCst) {
                             for h in taskbar::explorer_taskbars() {

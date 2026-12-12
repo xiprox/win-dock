@@ -51,6 +51,7 @@ If the dock ever stops without restoring the taskbar, run `win-dock --restore` f
 - **The taskbar** stays in Windows, hidden: the dock sets it to auto-hide and hides its window while the dock runs, and puts both back when it quits, even after a crash.
 - **The tray** works because the dock creates a window of the taskbar's own class, `Shell_TrayWnd`, ahead of explorer's.
   Apps' notification icons and taskbar-button calls (badges, progress) reach the dock first, and the dock passes everything on to explorer, so nothing is lost.
+  Apps that started before the dock keep sending badges to explorer's taskbar, so the dock loads a small hook into that explorer thread, which passes them on to the dock while it runs.
 - **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
 - **Files**: the dock keeps its log, pins, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\win-dock\`.
   It sends nothing off your machine.
