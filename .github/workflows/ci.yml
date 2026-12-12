@@ -1,0 +1,32 @@
+name: CI
+
+# Docs and the showcase image don't change what builds, so a push of only those skips CI.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".github/readme/**"
+      - ".claude/**"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - ".github/readme/**"
+      - ".claude/**"
+
+# A newer push to the same branch or pull request makes an unfinished run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The dev profile, as people build it day to day. The release build is release.yml's, which
+      # runs when a version ships. Cargo.lock stays in step with release PRs, since release-please's
+      # rust strategy bumps the version in both files.
+      - run: cargo build --locked

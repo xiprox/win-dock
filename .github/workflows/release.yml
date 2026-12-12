@@ -1,0 +1,59 @@
+name: Release
+
+# Every push to main updates release-please's release PR (version bump and changelog, from
+# conventional commits). Merging that PR creates the GitHub release, and the build job then builds
+# rust-dock.exe and attaches it to the release.
+#
+# Run it by hand (Actions → Release → Run workflow) for a dry run: it builds rust-dock.exe and keeps
+# it as a workflow artifact, without touching any release.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.rp.outputs.release_created }}
+      tag: ${{ steps.rp.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: rp
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  build:
+    needs: release-please
+    # always(): on a manual run release-please is skipped, and the build should still run.
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.created == 'true')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # build.rs embeds rust-dock.manifest, so the exe starts from Explorer without a console window.
+      - run: cargo build --release --locked
+
+      - name: Attach to the release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.release-please.outputs.tag }}" target/release/rust-dock.exe --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Keep the dry run's build
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-dock
+          path: target/release/rust-dock.exe

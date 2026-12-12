@@ -3,7 +3,9 @@ name = "rust-dock"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Prototype: a macOS-style dock that replaces the Windows 11 taskbar"
+description = "A macOS-style dock that replaces the Windows 11 taskbar"
+license = "MIT"
+repository = "https://github.com/xiprox/rust-dock"
 
 [dependencies]
 windows-core = "0.61"
