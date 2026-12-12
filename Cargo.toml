@@ -13,6 +13,7 @@ windows-future = "0.2"
 [dependencies.windows]
 version = "0.61"
 features = [
+    "Win32_Devices_FunctionDiscovery",
     "Foundation",
     "Foundation_Numerics",
     "Graphics",

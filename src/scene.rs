@@ -65,6 +65,9 @@ struct ItemVis {
     magnify: bool,
     scale_target: f32,
     indicator: Indicator,
+    /// Where sprite and indicator normally sit inside the slot (a drag offsets them).
+    sprite_base: Vector3,
+    dot_base: Vector3,
 }
 
 pub struct Scene {
@@ -78,8 +81,12 @@ pub struct Scene {
     light_on: bool,
     items_root: ContainerVisual,
     bar_geom: CompositionRoundedRectangleGeometry,
+    border_geom: CompositionRoundedRectangleGeometry,
     bar_known: bool,
     highlight: SpriteVisual,
+    highlight_on: bool,
+    /// The dragged icon's x (dock coordinates), read by its follow expression.
+    drag_props: CompositionPropertySet,
     implicit: ImplicitAnimationCollection,
     items: HashMap<String, ItemVis>,
     surfaces: HashMap<String, Option<Surface>>,
@@ -118,9 +125,16 @@ impl Scene {
         let tint = c.CreateShapeVisual()?;
         let shape = c.CreateSpriteShapeWithGeometry(&bar_geom)?;
         shape.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.09, 0.09, 0.11, 0.58).ui())?)?;
-        shape.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.16).ui())?)?;
-        shape.SetStrokeThickness(1.0)?;
         tint.Shapes()?.Append(&shape)?;
+        // The hairline border has its own outline, inset by half a pixel: a 1 px stroke
+        // centred on a whole-pixel edge smears over two rows on the straight sides, which
+        // made the rounded ends look brighter and thicker than the top and bottom.
+        let border_geom = c.CreateRoundedRectangleGeometry()?;
+        border_geom.SetCornerRadius(Vector2 { X: 18.0 * scale - 0.5, Y: 18.0 * scale - 0.5 })?;
+        let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
+        border.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.14).ui())?)?;
+        border.SetStrokeThickness(1.0)?;
+        tint.Shapes()?.Append(&border)?;
 
         // One pill that snaps to the hovered tray/status item.
         let highlight = c.CreateSpriteVisual()?;
@@ -160,6 +174,9 @@ impl Scene {
         light.SetMaxAttenuationCutoff(50.0 * scale)?;
         light.SetIntensity(0.0)?;
 
+        let drag_props = c.CreatePropertySet()?;
+        drag_props.InsertScalar(h!("X"), 0.0)?;
+
         // Any Offset change on an item slot glides instead of jumping.
         let implicit = c.CreateImplicitAnimationCollection()?;
         let glide = c.CreateVector3KeyFrameAnimation()?;
@@ -184,8 +201,11 @@ impl Scene {
             light_on: false,
             items_root,
             bar_geom,
+            border_geom,
             bar_known: false,
             highlight,
+            highlight_on: false,
+            drag_props,
             implicit,
             items: HashMap::new(),
             surfaces: HashMap::new(),
@@ -236,6 +256,7 @@ impl Scene {
         }
         self.label_text.clear();
         let _ = self.bar_geom.SetCornerRadius(Vector2 { X: 18.0 * scale, Y: 18.0 * scale });
+        let _ = self.border_geom.SetCornerRadius(Vector2 { X: 18.0 * scale - 0.5, Y: 18.0 * scale - 0.5 });
     }
 
     fn scalar(&self, to: f32, ms: f32) -> Result<ScalarKeyFrameAnimation> {
@@ -263,13 +284,19 @@ impl Scene {
         let c = self.g.c.clone();
         let off = Vector2 { X: bar.0, Y: bar.1 };
         let size = Vector2 { X: bar.2 - bar.0, Y: bar.3 - bar.1 };
+        let b_off = Vector2 { X: off.X + 0.5, Y: off.Y + 0.5 };
+        let b_size = Vector2 { X: size.X - 1.0, Y: size.Y - 1.0 };
         if !self.bar_known {
             self.bar_geom.SetOffset(off)?;
             self.bar_geom.SetSize(size)?;
+            self.border_geom.SetOffset(b_off)?;
+            self.border_geom.SetSize(b_size)?;
             self.bar_known = true;
         } else {
             self.bar_geom.StartAnimation(h!("Offset"), &self.vec2(off, 260.0)?)?;
             self.bar_geom.StartAnimation(h!("Size"), &self.vec2(size, 260.0)?)?;
+            self.border_geom.StartAnimation(h!("Offset"), &self.vec2(b_off, 260.0)?)?;
+            self.border_geom.StartAnimation(h!("Size"), &self.vec2(b_size, 260.0)?)?;
         }
 
         let mut seen = HashSet::new();
@@ -308,6 +335,8 @@ impl Scene {
                         magnify: false,
                         scale_target: 1.0,
                         indicator: Indicator::None,
+                        sprite_base: Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
+                        dot_base: Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
                     },
                 );
             }
@@ -347,7 +376,8 @@ impl Scene {
                 iv.dot.SetSize(dsize)?;
                 iv.dot_geom.SetSize(dsize)?;
                 iv.dot_geom.SetCornerRadius(Vector2 { X: dsize.Y / 2.0, Y: dsize.Y / 2.0 })?;
-                iv.dot.SetOffset(Vector3 { X: ((w - dsize.X) / 2.0).round(), Y: hgt + (5.0 * s).round(), Z: 0.0 })?;
+                iv.dot_base = Vector3 { X: ((w - dsize.X) / 2.0).round(), Y: hgt + (5.0 * s).round(), Z: 0.0 };
+                iv.dot.SetOffset(iv.dot_base)?;
                 let a = self.g.c.CreateScalarKeyFrameAnimation()?;
                 a.InsertKeyFrameWithEasingFunction(1.0, alpha, &self.g.ease)?;
                 a.SetDuration(ts(200.0))?;
@@ -393,7 +423,11 @@ impl Scene {
                 _ => (s.w, s.h),
             };
             sprite.SetSize(Vector2 { X: sw, Y: sh })?;
-            sprite.SetOffset(Vector3 { X: ((w - sw) / 2.0).round(), Y: ((hgt - sh) / 2.0).round(), Z: 0.0 })?;
+            let base = Vector3 { X: ((w - sw) / 2.0).round(), Y: ((hgt - sh) / 2.0).round(), Z: 0.0 };
+            sprite.SetOffset(base)?;
+            if let Some(iv) = self.items.get_mut(&spec.id) {
+                iv.sprite_base = base;
+            }
             // Presses (and any scale) happen around the middle of the content.
             sprite.SetCenterPoint(Vector3 { X: sw / 2.0, Y: sh / 2.0, Z: 0.0 })?;
         }
@@ -401,17 +435,13 @@ impl Scene {
     }
 
     /// The click effect: a quick press-in while the button is down, a firm spring back
-    /// on release. Start doesn't move; it darkens while held.
+    /// on release (Start included).
     pub fn press(&mut self, id: &str, down: bool) {
         let Some(iv) = self.items.get(id) else { return };
         let sprite = iv.sprite.clone();
         let lit = iv.magnify;
         let _ = (|| -> Result<()> {
             let c = &self.g.c;
-            if id == "start" {
-                sprite.SetOpacity(if down { 0.55 } else { 1.0 })?;
-                return Ok(());
-            }
             if down {
                 let a = c.CreateVector3KeyFrameAnimation()?;
                 a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 0.9, Y: 0.9, Z: 1.0 }, &self.g.ease)?;
@@ -542,17 +572,86 @@ impl Scene {
         }
     }
 
-    /// The pill behind the hovered tray/status item: it snaps, no transition.
+    /// The pill behind the hovered tray/status item: appears and disappears instantly,
+    /// and glides quickly (70 ms) from one item to the next.
     pub fn set_highlight(&mut self, r: Option<(f32, f32, f32, f32)>) {
         let _ = (|| -> Result<()> {
             match r {
                 Some((l, t, rr, b)) => {
-                    self.highlight.SetOffset(Vector3 { X: l, Y: t, Z: 0.0 })?;
-                    self.highlight.SetSize(Vector2 { X: rr - l, Y: b - t })?;
-                    self.highlight.SetOpacity(1.0)?;
+                    let off = Vector3 { X: l, Y: t, Z: 0.0 };
+                    let size = Vector2 { X: rr - l, Y: b - t };
+                    if self.highlight_on {
+                        let a = self.g.c.CreateVector3KeyFrameAnimation()?;
+                        a.InsertKeyFrameWithEasingFunction(1.0, off, &self.g.ease)?;
+                        a.SetDuration(ts(70.0))?;
+                        self.highlight.StartAnimation(h!("Offset"), &a)?;
+                        self.highlight.StartAnimation(h!("Size"), &self.vec2(size, 70.0)?)?;
+                    } else {
+                        self.highlight.StopAnimation(h!("Offset"))?;
+                        self.highlight.StopAnimation(h!("Size"))?;
+                        self.highlight.SetOffset(off)?;
+                        self.highlight.SetSize(size)?;
+                        self.highlight.SetOpacity(1.0)?;
+                        self.highlight_on = true;
+                    }
                 }
-                None => self.highlight.SetOpacity(0.0)?,
+                None => {
+                    self.highlight.SetOpacity(0.0)?;
+                    self.highlight_on = false;
+                }
             }
+            Ok(())
+        })();
+    }
+
+    pub fn drag_move(&mut self, x: f32) {
+        let _ = self.drag_props.InsertScalar(h!("X"), x);
+    }
+
+    /// Lifts an icon and glues it to the cursor: its sprite (and indicator) are offset
+    /// inside the slot by an expression on the cursor x, so it stays exactly under the
+    /// cursor even while its slot glides to a new position.
+    pub fn drag_start(&mut self, id: &str) {
+        let Some(iv) = self.items.get(id) else { return };
+        let _ = (|| -> Result<()> {
+            let c = &self.g.c;
+            let half = iv.size.0 / 2.0;
+            let kids = self.items_root.Children()?;
+            kids.Remove(&iv.slot)?;
+            kids.InsertAtTop(&iv.slot)?;
+            for (v, base) in [(&iv.sprite, iv.sprite_base), (&iv.dot, iv.dot_base)] {
+                let e = c.CreateExpressionAnimationWithExpression(h!("Vector3(p.X - slot.Offset.X - half + bx, by, 0)"))?;
+                e.SetReferenceParameter(h!("p"), &self.drag_props)?;
+                e.SetReferenceParameter(h!("slot"), &iv.slot)?;
+                e.SetScalarParameter(h!("half"), half)?;
+                e.SetScalarParameter(h!("bx"), base.X)?;
+                e.SetScalarParameter(h!("by"), base.Y)?;
+                v.StartAnimation(h!("Offset"), &e)?;
+            }
+            let lift = c.CreateVector3KeyFrameAnimation()?;
+            lift.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 1.08, Y: 1.08, Z: 1.0 }, &self.g.ease)?;
+            lift.SetDuration(ts(90.0))?;
+            iv.sprite.StartAnimation(h!("Scale"), &lift)?;
+            Ok(())
+        })();
+    }
+
+    /// Drops a dragged icon: it settles into its slot.
+    pub fn drag_end(&mut self, id: &str) {
+        let Some(iv) = self.items.get(id) else { return };
+        let _ = (|| -> Result<()> {
+            let c = &self.g.c;
+            for (v, base) in [(&iv.sprite, iv.sprite_base), (&iv.dot, iv.dot_base)] {
+                v.StopAnimation(h!("Offset"))?;
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, base, &self.g.ease)?;
+                a.SetDuration(ts(160.0))?;
+                v.StartAnimation(h!("Offset"), &a)?;
+            }
+            let settle = c.CreateVector3KeyFrameAnimation()?;
+            settle.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 }, &self.g.ease)?;
+            settle.SetDuration(ts(160.0))?;
+            iv.sprite.StartAnimation(h!("Scale"), &settle)?;
             Ok(())
         })();
     }

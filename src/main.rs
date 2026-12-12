@@ -9,11 +9,15 @@
 mod dock;
 mod gfx;
 mod menu;
+mod mixer;
+mod overflow;
 mod pins;
+mod popup;
 mod scene;
 mod status;
 mod taskbar;
 mod tray;
+mod traycfg;
 mod util;
 mod winlist;
 
@@ -53,6 +57,30 @@ fn main() {
             Some("quick-uri") => println!("ok={}", status::open_quick_settings_uri()),
             Some("notifications-uri") => println!("ok={}", status::open_notification_center_uri()),
             _ => println!("--open quick|notifications|start|quick-uri|notifications-uri"),
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--poke") {
+        // Test hook: ask the running dock to open a pop-up without taking focus (it closes
+        // by itself after a few seconds), so it can be screenshotted mid-session.
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
+        let code = match args.get(i + 1).map(String::as_str) {
+            Some("overflow") => 1,
+            Some("mixer") => 2,
+            Some("menu") => 3,
+            _ => {
+                println!("--poke overflow|mixer|menu");
+                return;
+            }
+        };
+        unsafe {
+            match FindWindowW(w!("RustDock"), None) {
+                Ok(h) if !h.is_invalid() => {
+                    let _ = PostMessageW(Some(h), RegisterWindowMessageW(w!("RustDockPoke")), WPARAM(code), LPARAM(0));
+                }
+                _ => println!("no running dock found"),
+            }
         }
         return;
     }

@@ -1,0 +1,249 @@
+//! Shared plumbing for the dock's pop-ups (menus, tray overflow, volume mixer): a window
+//! hosting a blurred translucent card with a soft shadow that fades and rises into place,
+//! and a modal loop that keeps the rest of the dock running underneath.
+//!
+//! A pop-up normally takes activation, so it gets the keyboard and learns about outside
+//! clicks by losing it. `--poke` opens pop-ups without activation (for screenshots that
+//! don't steal the user's focus); those close on a timer instead.
+
+use std::collections::HashSet;
+
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, Result, h, w};
+use windows_numerics::{Vector2, Vector3};
+
+use crate::gfx::{Gfx, Rgba, rect, ts};
+
+thread_local! {
+    static REGISTERED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    /// Set by `--poke`: the next pop-up opens without activation and closes by itself.
+    pub static PASSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct Card {
+    pub hwnd: HWND,
+    pub _target: DesktopWindowTarget,
+    /// Container for the card's content, in card coordinates (0,0 = card's top-left).
+    pub content: ContainerVisual,
+    /// Card rectangle in window coordinates (for hit-testing mouse messages).
+    pub rect: (f32, f32, f32, f32),
+    pub passive: bool,
+}
+
+/// Opens a card of `w`×`h` with its bottom edge centred on `anchor` (screen coordinates),
+/// kept on the monitor.
+#[allow(clippy::too_many_arguments)]
+pub fn open(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, h: f32, anchor: POINT, scale: f32, mon: RECT) -> Option<Card> {
+    let px = |v: f32| (v * scale).round();
+    let margin = px(28.0);
+    let cx = (anchor.x as f32 - w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - w - px(8.0)).round();
+    let cy = (anchor.y as f32 - h).max(mon.top as f32 + px(8.0)).round();
+    let passive = PASSIVE.with(|p| p.replace(false));
+    let hwnd = unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let name = class.to_string().unwrap_or_default();
+        if REGISTERED.with(|r| r.borrow_mut().insert(name)) {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: proc,
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        }
+        let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        if passive {
+            ex |= WS_EX_NOACTIVATE;
+        }
+        CreateWindowExW(
+            ex,
+            class,
+            w!("rust-dock pop-up"),
+            WS_POPUP,
+            (cx - margin) as i32,
+            (cy - margin) as i32,
+            (w + margin * 2.0) as i32,
+            (h + margin * 2.0) as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()?
+    };
+    unsafe {
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        let corner = DWMWCP_DONOTROUND.0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+    }
+    match build(g, hwnd, w, h, margin, scale) {
+        Ok((target, content)) => {
+            unsafe {
+                if passive {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    SetTimer(Some(hwnd), 0xC105E, 3500, None);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                }
+            }
+            Some(Card { hwnd, _target: target, content, rect: (margin, margin, margin + w, margin + h), passive })
+        }
+        Err(e) => {
+            crate::log!("popup: build failed: {e}");
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            None
+        }
+    }
+}
+
+/// Timer id a passive pop-up uses to close itself (pop-up wndprocs treat it as "done").
+pub const PASSIVE_TIMER: usize = 0xC105E;
+
+fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual)> {
+    let c = g.c.clone();
+    let (target, root) = g.target(hwnd)?;
+    let radius = (8.0 * s).round();
+    let card = c.CreateContainerVisual()?;
+    card.SetSize(Vector2 { X: cw, Y: ch })?;
+    let geom = c.CreateRoundedRectangleGeometry()?;
+    geom.SetSize(Vector2 { X: cw, Y: ch })?;
+    geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+    if let Some(mask) = g.surface(cw, ch, |dc| Gfx::fill_round(dc, rect(0.0, 0.0, cw, ch), radius, Rgba(0.0, 0.0, 0.0, 1.0))) {
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetBlurRadius(26.0 * s)?;
+        shadow.SetOpacity(0.5)?;
+        shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
+        shadow.SetMask(&mask.brush)?;
+        let host = c.CreateSpriteVisual()?;
+        host.SetSize(Vector2 { X: cw, Y: ch })?;
+        host.SetShadow(&shadow)?;
+        card.Children()?.InsertAtTop(&host)?;
+    }
+    let backdrop = c.CreateSpriteVisual()?;
+    backdrop.SetSize(Vector2 { X: cw, Y: ch })?;
+    backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+    backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+    card.Children()?.InsertAtTop(&backdrop)?;
+    let tint = c.CreateShapeVisual()?;
+    tint.SetSize(Vector2 { X: cw, Y: ch })?;
+    let shape = c.CreateSpriteShapeWithGeometry(&geom)?;
+    shape.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.82).ui())?)?;
+    tint.Shapes()?.Append(&shape)?;
+    // Border on its own outline, inset half a pixel, so the 1 px stroke is one crisp row
+    // all the way round (centred on the edge, the corners came out brighter than the sides).
+    let border_geom = c.CreateRoundedRectangleGeometry()?;
+    border_geom.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+    border_geom.SetSize(Vector2 { X: cw - 1.0, Y: ch - 1.0 })?;
+    border_geom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
+    let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
+    border.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.12).ui())?)?;
+    border.SetStrokeThickness(1.0)?;
+    tint.Shapes()?.Append(&border)?;
+    card.Children()?.InsertAtTop(&tint)?;
+    let content = c.CreateContainerVisual()?;
+    card.Children()?.InsertAtTop(&content)?;
+    root.Children()?.InsertAtTop(&card)?;
+
+    // Open: fade in while rising a few pixels into place.
+    card.SetOffset(Vector3 { X: margin, Y: margin + 8.0 * s, Z: 0.0 })?;
+    card.SetOpacity(0.0)?;
+    let rise = c.CreateVector3KeyFrameAnimation()?;
+    rise.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: margin, Y: margin, Z: 0.0 }, &g.ease)?;
+    rise.SetDuration(ts(180.0))?;
+    card.StartAnimation(h!("Offset"), &rise)?;
+    let fade = c.CreateScalarKeyFrameAnimation()?;
+    fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
+    fade.SetDuration(ts(110.0))?;
+    card.StartAnimation(h!("Opacity"), &fade)?;
+    Ok((target, content))
+}
+
+/// A rounded "hover" pill that snaps to wherever `place` puts it.
+pub fn highlight(g: &Gfx, parent: &ContainerVisual, s: f32) -> Result<SpriteVisual> {
+    let c = &g.c;
+    let hl = c.CreateSpriteVisual()?;
+    hl.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.09).ui())?)?;
+    hl.SetOpacity(0.0)?;
+    let geom = c.CreateRoundedRectangleGeometry()?;
+    geom.SetCornerRadius(Vector2 { X: 5.0 * s, Y: 5.0 * s })?;
+    let follow = c.CreateExpressionAnimationWithExpression(h!("v.Size"))?;
+    follow.SetReferenceParameter(h!("v"), &hl)?;
+    geom.StartAnimation(h!("Size"), &follow)?;
+    hl.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+    parent.Children()?.InsertAtTop(&hl)?;
+    Ok(hl)
+}
+
+pub fn place(hl: &SpriteVisual, r: Option<(f32, f32, f32, f32)>) {
+    let _ = (|| -> Result<()> {
+        match r {
+            Some((l, t, rr, b)) => {
+                hl.SetOffset(Vector3 { X: l, Y: t, Z: 0.0 })?;
+                hl.SetSize(Vector2 { X: rr - l, Y: b - t })?;
+                hl.SetOpacity(1.0)?;
+            }
+            None => hl.SetOpacity(0.0)?,
+        }
+        Ok(())
+    })();
+}
+
+/// Adds a sprite showing `surface` at (x, y) in `parent`.
+pub fn sprite(g: &Gfx, parent: &ContainerVisual, surface: &crate::gfx::Surface, x: f32, y: f32) -> Result<SpriteVisual> {
+    let v = g.c.CreateSpriteVisual()?;
+    v.SetBrush(&surface.brush)?;
+    v.SetSize(Vector2 { X: surface.w, Y: surface.h })?;
+    v.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0.0 })?;
+    parent.Children()?.InsertAtTop(&v)?;
+    Ok(v)
+}
+
+/// A solid rectangle (separators, slider tracks).
+pub fn solid(g: &Gfx, parent: &ContainerVisual, color: Rgba, l: f32, t: f32, w: f32, h: f32, radius: f32) -> Result<SpriteVisual> {
+    let c = &g.c;
+    let v = c.CreateSpriteVisual()?;
+    v.SetBrush(&c.CreateColorBrushWithColor(color.ui())?)?;
+    v.SetSize(Vector2 { X: w, Y: h })?;
+    v.SetOffset(Vector3 { X: l, Y: t, Z: 0.0 })?;
+    if radius > 0.0 {
+        let geom = c.CreateRoundedRectangleGeometry()?;
+        geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        let follow = c.CreateExpressionAnimationWithExpression(h!("v.Size"))?;
+        follow.SetReferenceParameter(h!("v"), &v)?;
+        geom.StartAnimation(h!("Size"), &follow)?;
+        v.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+    }
+    parent.Children()?.InsertAtTop(&v)?;
+    Ok(v)
+}
+
+/// Runs messages until `done()` says so, like TrackPopupMenu's loop.
+pub fn modal_loop(done: impl Fn() -> bool) {
+    unsafe {
+        let mut msg = MSG::default();
+        while !done() {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if r.0 == -1 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

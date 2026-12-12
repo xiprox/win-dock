@@ -104,10 +104,19 @@ enum Kind {
     App(usize),
     Sep,
     Tray(IconKey),
+    Overflow,
     Volume,
     Network,
     Battery,
     Clock,
+}
+
+/// An app icon being dragged to a new place.
+struct Drag {
+    id: String,
+    app: usize,
+    start_x: i32,
+    active: bool,
 }
 
 struct Item {
@@ -184,6 +193,10 @@ enum Action {
     Launch(String),
     Menu(Vec<Entry>, POINT),
     Tray(IconKey, TrayMouse, POINT),
+    /// Ctrl+right-click on a tray icon: move it between the dock and the overflow.
+    TrayPlacement(IconKey, bool, POINT),
+    Overflow(POINT),
+    Mixer(POINT),
     Run(fn()),
 }
 
@@ -207,6 +220,13 @@ struct Dock {
     tracking: bool,
     /// Scene id of the item under a held mouse button (for the press effect).
     pressed: Option<String>,
+    drag: Option<Drag>,
+    /// Windows' per-icon "show on taskbar" flags (dock vs overflow).
+    traycfg: crate::traycfg::Settings,
+    /// Placement chosen in the dock for icons Windows has no entry for yet.
+    placement_override: HashMap<IconKey, bool>,
+    slow_ticks: u32,
+    poke_msg: u32,
     flashing: HashSet<isize>,
     foreground: HWND,
     status: status::Shared,
@@ -293,6 +313,11 @@ pub fn run(opts: Options) {
             hover: None,
             tracking: false,
             pressed: None,
+            drag: None,
+            traycfg: crate::traycfg::Settings::load(),
+            placement_override: HashMap::new(),
+            slow_ticks: 0,
+            poke_msg: RegisterWindowMessageW(w!("RustDockPoke")),
             flashing: HashSet::new(),
             foreground: GetForegroundWindow(),
             status,
@@ -501,6 +526,48 @@ fn perform(hwnd: HWND, action: Action) {
         Action::Launch(t) => shell_open(&t),
         Action::Tray(k, m, p) => tray::send_mouse(k, m, p),
         Action::Run(f) => f(),
+        Action::Overflow(anchor) => {
+            let Some((mut g, scale, mon, icons)) = with_dock(|d| {
+                d.hover = None;
+                d.update_hover(None);
+                (d.scene.g.clone(), d.scale, d.mon, d.hidden_icons())
+            }) else {
+                return;
+            };
+            let gap = (6.0 * scale).round() as i32;
+            if let Some(c) = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon) {
+                let icon = &icons[c.index];
+                let mut cursor = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut cursor);
+                }
+                if c.ctrl && c.mouse == TrayMouse::Right {
+                    perform(hwnd, Action::TrayPlacement(icon.key, false, cursor));
+                } else {
+                    tray::send_mouse(icon.key, c.mouse, cursor);
+                }
+            }
+        }
+        Action::Mixer(anchor) => {
+            let Some((mut g, scale, mon)) = with_dock(|d| {
+                d.hover = None;
+                d.update_hover(None);
+                (d.scene.g.clone(), d.scale, d.mon)
+            }) else {
+                return;
+            };
+            let gap = (6.0 * scale).round() as i32;
+            if crate::mixer::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon) {
+                status::open_sound_settings();
+            }
+            with_dock(|d| d.redraw());
+        }
+        Action::TrayPlacement(key, in_dock, pt) => {
+            let text = if in_dock { "Move to the overflow" } else { "Show in the dock" };
+            if show_menu(hwnd, &[entry(text, Cmd::Run(|| {}))], pt).is_some() {
+                with_dock(|d| d.set_promoted(key, !in_dock));
+            }
+        }
         Action::Menu(entries, pt) => {
             with_dock(|d| {
                 d.hover = None;
@@ -543,7 +610,7 @@ fn run_cmd(hwnd: HWND, cmd: Cmd) {
     }
 }
 
-fn app_name(aumid: Option<&str>, exe: Option<&str>) -> Option<String> {
+pub(crate) fn app_name(aumid: Option<&str>, exe: Option<&str>) -> Option<String> {
     unsafe {
         if let Some(a) = aumid {
             let p = wide(&format!("shell:AppsFolder\\{a}"));
@@ -727,7 +794,9 @@ impl Dock {
         items.push(Item { kind: Kind::Sep, l: x, t: icon_t + self.s(6.0), r: x + sep_w, b: icon_b - self.s(6.0) });
         x += sep_w + self.s(12.0);
 
-        let icons: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden).collect();
+        let all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden).collect();
+        let hidden_count = all.iter().filter(|i| !self.is_promoted(i)).count();
+        let icons: Vec<_> = all.into_iter().filter(|i| self.is_promoted(i)).collect();
         let rows = if icons.len() > 6 { 2 } else { 1 };
         let cols = icons.len().div_ceil(rows).max(1);
         let cell = self.s(TRAY_CELL);
@@ -740,7 +809,7 @@ impl Dock {
             items.push(Item { kind: Kind::Tray(icon.key), l, t, r: l + cell, b: t + cell });
         }
         if !icons.is_empty() {
-            x = tray_x0 + cols as f32 * cell + self.s(8.0);
+            x = tray_x0 + cols as f32 * cell + self.s(4.0);
         }
         let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         let status_cell = self.s(STATUS_CELL);
@@ -748,6 +817,10 @@ impl Dock {
             items.push(Item { kind, l: *x, t: icon_t, r: *x + w, b: icon_b });
             *x += w;
         };
+        if hidden_count > 0 {
+            push(Kind::Overflow, self.s(26.0), &mut x);
+        }
+        x += self.s(4.0);
         push(Kind::Network, status_cell, &mut x);
         if snap.volume.is_some() {
             push(Kind::Volume, status_cell, &mut x);
@@ -784,6 +857,39 @@ impl Dock {
         self.bar_r = x0 + total + self.s(SIDE);
         self.items = items;
         tray::set_rects(rects);
+    }
+
+    /// Whether a tray icon sits in the dock (vs the overflow): Windows' own "show on
+    /// taskbar" flag, unless it was changed in the dock for an icon Windows doesn't know.
+    fn is_promoted(&self, icon: &tray::TrayIcon) -> bool {
+        if let Some(&p) = self.placement_override.get(&icon.key) {
+            return p;
+        }
+        let guid = match icon.key {
+            IconKey::Guid(g) => Some(g),
+            _ => None,
+        };
+        self.traycfg.find(icon.exe.as_deref(), icon.uid, guid).map(|e| e.promoted).unwrap_or(false)
+    }
+
+    fn set_promoted(&mut self, key: IconKey, promoted: bool) {
+        if let Some(icon) = tray::icons().into_iter().find(|i| i.key == key) {
+            let guid = match key {
+                IconKey::Guid(g) => Some(g),
+                _ => None,
+            };
+            if self.traycfg.set_promoted(icon.exe.as_deref(), icon.uid, guid, promoted) {
+                self.placement_override.remove(&key);
+            } else {
+                self.placement_override.insert(key, promoted);
+            }
+            self.layout();
+            self.redraw();
+        }
+    }
+
+    fn hidden_icons(&self) -> Vec<tray::TrayIcon> {
+        tray::icons().into_iter().filter(|i| !i.hidden && !self.is_promoted(i)).collect()
     }
 
     fn indicator(&self, a: &App) -> Indicator {
@@ -838,6 +944,7 @@ impl Dock {
                         Indicator::None,
                     )
                 }
+                Kind::Overflow => ("overflow".to_string(), Content::Glyph { glyph: "\u{E70E}".into(), alpha: 0.85 }, "glyph:\u{E70E}:0.85".into(), false, Indicator::None),
                 Kind::Volume => {
                     let g = match snap.volume {
                         Some((_, true)) => "\u{E74F}",
@@ -889,6 +996,10 @@ impl Dock {
                 }
             }
             Kind::Tray(k) => tray::icons().iter().find(|i| i.key == *k).map(|i| i.tip.replace(['\r', '\n'], "  ")).unwrap_or_default(),
+            Kind::Overflow => match self.hidden_icons().len() {
+                1 => "1 more tray icon".to_string(),
+                n => format!("{n} more tray icons"),
+            },
             Kind::Volume => match snap.volume {
                 Some((v, m)) => format!("Volume {v}%{}", if m { " (muted)" } else { "" }),
                 None => String::new(),
@@ -921,7 +1032,7 @@ impl Dock {
             Some(it) => {
                 let hl = match it.kind {
                     Kind::Tray(_) => Some((it.l + 1.0, it.t + 1.0, it.r - 1.0, it.b - 1.0)),
-                    Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
+                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
                     _ => None,
                 };
                 ((it.l + it.r) / 2.0, hl)
@@ -1014,14 +1125,84 @@ impl Dock {
         }
     }
 
-    fn on_press(&mut self, x: i32, y: i32) {
+    fn on_press(&mut self, x: i32, y: i32, left: bool) {
         self.release();
-        if let Some(id) = self.hit(x, y).and_then(|i| self.item_id(i)) {
+        let hit = self.hit(x, y);
+        if let Some(id) = hit.and_then(|i| self.item_id(i)) {
             self.scene.press(&id, true);
+            // A left press on an app icon may turn into a drag.
+            if let (true, Some(Kind::App(app))) = (left, hit.map(|i| self.items[i].kind.clone())) {
+                self.drag = Some(Drag { id: id.clone(), app, start_x: x, active: false });
+            }
             self.pressed = Some(id);
             // Keep getting mouse input until the button comes up, even off the dock.
             unsafe { SetCapture(self.hwnd) };
         }
+    }
+
+    /// Moves a dragged app icon: past a few pixels it lifts and follows the cursor, and
+    /// the others make room as it crosses their slots (within its group: pinned apps
+    /// among pins, running apps among running apps).
+    fn on_drag_move(&mut self, x: i32) {
+        let Some(d) = self.drag.as_mut() else { return };
+        if !d.active {
+            if (x - d.start_x).abs() < (6.0 * self.scale) as i32 {
+                return;
+            }
+            d.active = true;
+            let id = d.id.clone();
+            self.pressed = None;
+            self.scene.press(&id, false);
+            self.scene.drag_move(x as f32);
+            self.scene.drag_start(&id);
+            self.hover = None;
+            self.update_hover(None);
+            self.scene.set_light(None);
+        }
+        self.scene.drag_move(x as f32);
+        let Some(d) = self.drag.as_ref() else { return };
+        let from = d.app;
+        let pinned = self.apps[from].pin.is_some();
+        let target = self
+            .items
+            .iter()
+            .filter_map(|it| match it.kind {
+                Kind::App(j) if self.apps[j].pin.is_some() == pinned => Some((j, ((it.l + it.r) / 2.0 - x as f32).abs())),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(j, _)| j);
+        if let Some(to) = target.filter(|&to| to != from) {
+            let app = self.apps.remove(from);
+            self.apps.insert(to, app);
+            if pinned {
+                let p = self.pins.remove(from);
+                self.pins.insert(to, p);
+            } else {
+                self.running_order = self.apps.iter().filter(|a| a.pin.is_none()).map(|a| a.id.clone()).collect();
+            }
+            if let Some(d) = self.drag.as_mut() {
+                d.app = to;
+            }
+            self.layout();
+            self.redraw();
+        }
+    }
+
+    /// Ends a drag. Returns true if it was a real drag (so the release isn't a click).
+    fn end_drag(&mut self) -> bool {
+        let Some(d) = self.drag.take() else { return false };
+        if !d.active {
+            return false;
+        }
+        self.scene.drag_end(&d.id);
+        if self.apps.get(d.app).is_some_and(|a| a.pin.is_some()) {
+            pins::save(&self.pins);
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        true
     }
 
     fn release(&mut self) {
@@ -1066,9 +1247,12 @@ impl Dock {
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
             (Kind::App(i), WM_MBUTTONUP) => self.apps[i].launch_target().map(Action::Launch).unwrap_or(Action::None),
             (Kind::App(i), WM_RBUTTONUP) => Action::Menu(self.app_menu(i), anchor),
+            (Kind::Tray(k), WM_RBUTTONUP) if ctrl_down() => Action::TrayPlacement(k, true, anchor),
             (Kind::Tray(k), WM_LBUTTONUP) => Action::Tray(k, TrayMouse::Left, cursor),
             (Kind::Tray(k), WM_LBUTTONDBLCLK) => Action::Tray(k, TrayMouse::Double, cursor),
             (Kind::Tray(k), WM_RBUTTONUP) => Action::Tray(k, TrayMouse::Right, cursor),
+            (Kind::Overflow, WM_LBUTTONUP | WM_RBUTTONUP) => Action::Overflow(anchor),
+            (Kind::Volume, WM_LBUTTONUP) => Action::Mixer(anchor),
             (Kind::Tray(k), WM_MBUTTONUP) => Action::Tray(k, TrayMouse::Middle, cursor),
             (Kind::Volume, WM_MOUSEWHEEL) => {
                 status::adjust_volume(&self.status, 0.02 * (wheel as f32 / 120.0));
@@ -1078,7 +1262,7 @@ impl Dock {
                 status::toggle_mute(&self.status);
                 Action::Redraw
             }
-            (Kind::Volume | Kind::Network | Kind::Battery, WM_LBUTTONUP) => Action::Run(status::open_quick_settings),
+            (Kind::Network | Kind::Battery, WM_LBUTTONUP) => Action::Run(status::open_quick_settings),
             (Kind::Volume, WM_RBUTTONUP) => Action::Menu(
                 vec![
                     entry("Mute / unmute", Cmd::Mute),
@@ -1228,6 +1412,10 @@ impl Dock {
     }
 }
 
+fn ctrl_down() -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0 }
+}
+
 fn window_icon(hwnd: HWND) -> Option<isize> {
     unsafe {
         let mut r = 0usize;
@@ -1278,10 +1466,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                         d.on_explorer_restart_check();
-                        if pruned {
+                        // Pick up "show on taskbar" changes (and entries explorer creates
+                        // for new icons) every few seconds.
+                        d.slow_ticks += 1;
+                        let mut relayout = pruned;
+                        if d.slow_ticks % 3 == 0 {
+                            let before: Vec<bool> = tray::icons().iter().map(|i| d.is_promoted(i)).collect();
+                            d.traycfg.reload();
+                            let after: Vec<bool> = tray::icons().iter().map(|i| d.is_promoted(i)).collect();
+                            relayout |= before != after;
+                        }
+                        if relayout {
                             d.layout();
                         }
-                        d.refresh_windows(pruned);
+                        d.refresh_windows(relayout);
                         d.scene.gc();
                     });
                 }
@@ -1375,7 +1573,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
-        WM_MOUSEMOVE => with_dock(|d| d.on_mouse_move(get_x_lparam(lp.0), get_y_lparam(lp.0))).unwrap_or(Action::None),
+        WM_MOUSEMOVE => with_dock(|d| {
+            if d.drag.is_some() && wp.0 & 0x0001 != 0 {
+                // MK_LBUTTON held: a press on an app icon that may be (or is) a drag.
+                d.on_drag_move(get_x_lparam(lp.0));
+                if d.drag.as_ref().is_some_and(|g| g.active) {
+                    return Action::None;
+                }
+            }
+            d.on_mouse_move(get_x_lparam(lp.0), get_y_lparam(lp.0))
+        })
+        .unwrap_or(Action::None),
         WM_MOUSELEAVE => {
             with_dock(|d| d.on_leave());
             return LRESULT(0);
@@ -1387,6 +1595,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             match with_dock(|d| {
+                if d.end_drag() {
+                    return Action::None;
+                }
                 d.release();
                 d.on_click(get_x_lparam(lp.0), get_y_lparam(lp.0), msg, 0)
             }) {
@@ -1409,7 +1620,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             if !menu::is_open() {
-                with_dock(|d| d.on_press(get_x_lparam(lp.0), get_y_lparam(lp.0)));
+                with_dock(|d| d.on_press(get_x_lparam(lp.0), get_y_lparam(lp.0), msg == WM_LBUTTONDOWN));
             }
             return LRESULT(0);
         }
@@ -1417,6 +1628,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_dock(|d| {
                 if let Some(id) = d.pressed.take() {
                     d.scene.press(&id, false);
+                }
+                if let Some(drag) = d.drag.take() {
+                    if drag.active {
+                        d.scene.drag_end(&drag.id);
+                        if d.apps.get(drag.app).is_some_and(|a| a.pin.is_some()) {
+                            pins::save(&d.pins);
+                        }
+                    }
                 }
             });
             return LRESULT(0);
@@ -1464,7 +1683,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         m => {
-            let (shellhook, created) = with_dock(|d| (d.shellhook_msg, d.taskbar_created_msg)).unwrap_or((0, 0));
+            let (shellhook, created, poke) = with_dock(|d| (d.shellhook_msg, d.taskbar_created_msg, d.poke_msg)).unwrap_or((0, 0, 0));
+            if m != 0 && m == poke && !menu::is_open() {
+                // --poke: open a pop-up without taking focus, for screenshots.
+                let action = with_dock(|d| {
+                    let find = |k: &Kind| d.items.iter().position(|i| &i.kind == k).map(|i| d.screen_anchor(i));
+                    match wp.0 {
+                        1 => find(&Kind::Overflow).map(Action::Overflow),
+                        2 => find(&Kind::Volume).map(Action::Mixer),
+                        3 => find(&Kind::Start).map(|a| Action::Menu(d.dock_menu(), a)),
+                        _ => None,
+                    }
+                })
+                .flatten();
+                log!("dock: poke {} -> {}", wp.0, if action.is_some() { "opening" } else { "nothing to open" });
+                if let Some(a) = action {
+                    crate::popup::PASSIVE.with(|p| p.set(true));
+                    perform(hwnd, a);
+                }
+                return LRESULT(0);
+            }
             if m != 0 && m == shellhook {
                 let h = HWND(lp.0 as _);
                 with_dock(|d| d.on_shell_hook(wp.0 & 0xffff, h));
