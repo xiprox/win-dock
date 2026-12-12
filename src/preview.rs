@@ -104,6 +104,63 @@ struct State {
     tracking: bool,
     /// The card in window coordinates (everything else is shadow margin).
     card: (f32, f32, f32, f32),
+    /// The window being peeked at (the rest of the desktop faded away), if any.
+    peek: Option<HWND>,
+}
+
+const TIMER_PEEK: usize = 1;
+/// How long the cursor rests on a tile before its window is peeked at; from then on the
+/// peek follows the cursor from tile to tile at once.
+const PEEK_DELAY_MS: u32 = 300;
+
+/// Peek, as the taskbar does on hovering a thumbnail: DWM shows that one window in place
+/// and fades the others to glass. dwmapi's DwmpActivateLivePreview (ordinal 113, not
+/// exported by name); taskbar replacements use it the same way.
+type LivePreviewFn = unsafe extern "system" fn(u32, HWND, HWND, u32, usize) -> i32;
+
+fn live_preview() -> Option<LivePreviewFn> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let p = *F.get_or_init(|| unsafe {
+        LoadLibraryW(w!("dwmapi.dll"))
+            .ok()
+            .and_then(|m| GetProcAddress(m, windows::core::PCSTR(113usize as *const u8)))
+            .map(|f| f as usize)
+            .unwrap_or(0)
+    });
+    (p != 0).then(|| unsafe { std::mem::transmute::<usize, LivePreviewFn>(p) })
+}
+
+/// Peeks at `target` (keeping the preview card above it), or ends the peek.
+fn set_peek(s: &mut State, target: Option<HWND>) {
+    if s.peek == target {
+        return;
+    }
+    let Some(f) = live_preview() else { return };
+    unsafe {
+        match target {
+            Some(w) => {
+                f(1, w, s.hwnd, 1, 0);
+            }
+            None => {
+                f(0, HWND::default(), HWND::default(), 1, 0);
+            }
+        }
+    }
+    s.peek = target;
+}
+
+/// `--poke peek`: peeks at the first window of the open preview.
+pub fn peek_first() {
+    PREVIEW.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(s) = p.as_mut() {
+                if let Some(h) = s.tiles.first().map(|t| t.hwnd) {
+                    set_peek(s, Some(h));
+                }
+            }
+        }
+    });
 }
 
 /// The window and its compositor target, kept for the dock's lifetime.
@@ -146,8 +203,10 @@ pub fn cursor_inside() -> bool {
 /// Drops the current card and its thumbnails; the window stays (hidden unless `keep`).
 fn clear(keep: bool) {
     let state = PREVIEW.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.take()));
-    if let Some(s) = state {
+    if let Some(mut s) = state {
+        set_peek(&mut s, None);
         unsafe {
+            let _ = KillTimer(Some(s.hwnd), TIMER_PEEK);
             for t in &s.tiles {
                 if let Some(th) = t.thumb {
                     let _ = DwmUnregisterThumbnail(th);
@@ -210,6 +269,8 @@ fn host(g: &Gfx) -> Option<(HWND, ContainerVisual)> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
         let corner = DWMWCP_DONOTROUND.0;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+        // The card stays while it peeks at a window (and the dock does too).
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         match g.target_below(hwnd) {
             Ok((target, root)) => {
                 HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, _target: target, root: root.clone() }));
@@ -408,6 +469,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             close_glyph,
             tracking: false,
             card: (margin, margin, margin + card_w, margin + card_h),
+            peek: None,
         })
     });
 }
@@ -419,6 +481,23 @@ fn update_hover(s: &mut State, x: f32, y: f32, margin: f32) {
         let c = s.tiles[i].close;
         cx >= c.0 && cx < c.2 && cy >= c.1 && cy < c.3
     });
+    if hit != s.hover {
+        // Peek: after a short rest on a tile, then straight from tile to tile; off the
+        // tiles, the desktop comes back.
+        unsafe {
+            let _ = KillTimer(Some(s.hwnd), TIMER_PEEK);
+        }
+        match hit {
+            Some(i) if s.peek.is_some() => {
+                let h = s.tiles[i].hwnd;
+                set_peek(s, Some(h));
+            }
+            Some(_) => unsafe {
+                SetTimer(Some(s.hwnd), TIMER_PEEK, PEEK_DELAY_MS, None);
+            },
+            None => set_peek(s, None),
+        }
+    }
     if hit != s.hover || on_close.unwrap_or(false) != s.hover_close {
         s.hover = hit;
         s.hover_close = on_close.unwrap_or(false);
@@ -490,6 +569,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 true
             }
+            WM_TIMER if wp.0 == TIMER_PEEK => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_PEEK);
+                }
+                if let Some(i) = s.hover {
+                    let h = s.tiles[i].hwnd;
+                    set_peek(s, Some(h));
+                }
+                true
+            }
             WM_MOUSEACTIVATE => false,
             _ => false,
         }
@@ -500,6 +589,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::winlist::activate(h);
         }
         After::Close(h) => {
+            PREVIEW.with(|p| {
+                if let Some(s) = p.borrow_mut().as_mut() {
+                    set_peek(s, None);
+                }
+            });
             crate::winlist::close(h);
         }
         After::None => {}

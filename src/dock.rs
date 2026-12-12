@@ -61,6 +61,10 @@ const TIMER_CONCEALED: usize = 19;
 const TIMER_WORKAREA_LOG: usize = 20;
 /// The bar finished gliding narrower: shrink the mouse area to match.
 const TIMER_REGION: usize = 21;
+/// Once, after start: "TaskbarButtonCreated" to the windows in the dock, so apps send their
+/// badges and progress again (they went to explorer before our taskband existed). It's what
+/// they get when explorer restarts.
+const TIMER_BUTTONS_CREATED: usize = 22;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -396,12 +400,17 @@ pub fn run(opts: Options) {
             d.refresh_windows(true);
             if d.settings.autohide {
                 // Up at start, then away once the cursor isn't on it.
-                SetTimer(Some(hwnd), TIMER_AUTOHIDE, 100, None);
+                SetTimer(Some(hwnd), TIMER_AUTOHIDE, 50, None);
             }
         });
         if opts.tray {
             let host = with_dock(|d| d.bar_screen_rect()).unwrap_or_default();
             tray::start(hwnd, host, true);
+            // ITaskbarList calls (badges, progress) come to us too, and go on to explorer.
+            if let Some(band) = crate::taskband::start(hwnd) {
+                tray::set_taskband(band);
+                SetTimer(Some(hwnd), TIMER_BUTTONS_CREATED, 2500, None);
+            }
         }
         let _ = RegisterShellHookWindow(hwnd);
         crate::droptarget::register(hwnd);
@@ -444,6 +453,7 @@ fn shutdown() {
     }
     let owners = tray::established_owners();
     tray::stop();
+    crate::taskband::stop();
     let taskbar = with_dock(|d| {
         crate::droptarget::revoke(d.hwnd);
         d.unregister_appbar();
@@ -640,6 +650,22 @@ fn shell_open(target: &str) {
     }
 }
 
+thread_local! {
+    /// The pop-up that closed last, where it was anchored, and when.
+    static LAST_CLOSED: Cell<Option<(u8, i32, std::time::Instant)>> = const { Cell::new(None) };
+}
+
+/// Clicking a pop-up's own icon closes it. Some pop-ups close as the button goes down
+/// (the overflow watches clicks outside it), so the same click's release must not open
+/// it again.
+fn reopen_blocked(tag: u8, anchor_x: i32) -> bool {
+    LAST_CLOSED.get().is_some_and(|(t, x, at)| t == tag && x == anchor_x && at.elapsed().as_millis() < 450)
+}
+
+fn note_closed(tag: u8, anchor_x: i32) {
+    LAST_CLOSED.set(Some((tag, anchor_x, std::time::Instant::now())));
+}
+
 /// Runs an action outside the DOCK borrow: menus and ShellExecute pump messages.
 fn perform(hwnd: HWND, action: Action) {
     if matches!(action, Action::Menu(..) | Action::Overflow(_) | Action::Mixer(_) | Action::TrayPlacement(..)) {
@@ -656,6 +682,9 @@ fn perform(hwnd: HWND, action: Action) {
         Action::Tray(k, m, p) => tray::send_mouse(k, m, p),
         Action::Run(f) => f(),
         Action::Overflow(anchor) => {
+            if reopen_blocked(1, anchor.x) {
+                return;
+            }
             let Some((mut g, scale, mon, icons)) = with_dock(|d| {
                 d.hover = None;
                 d.update_hover(None);
@@ -665,7 +694,9 @@ fn perform(hwnd: HWND, action: Action) {
             };
             let gap = (6.0 * scale).round() as i32;
             let drop_zone = with_dock(|d| d.win).unwrap_or_default();
-            if let Some(c) = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon, drop_zone) {
+            let chosen = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon, drop_zone);
+            note_closed(1, anchor.x);
+            if let Some(c) = chosen {
                 let icon = &icons[c.index];
                 let mut cursor = POINT::default();
                 unsafe {
@@ -680,6 +711,9 @@ fn perform(hwnd: HWND, action: Action) {
             }
         }
         Action::Mixer(anchor) => {
+            if reopen_blocked(2, anchor.x) {
+                return;
+            }
             let Some((mut g, scale, mon)) = with_dock(|d| {
                 d.hover = None;
                 d.update_hover(None);
@@ -689,6 +723,7 @@ fn perform(hwnd: HWND, action: Action) {
             };
             let gap = (6.0 * scale).round() as i32;
             crate::mixer::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
+            note_closed(2, anchor.x);
             with_dock(|d| d.redraw());
         }
         Action::TrayPlacement(key, in_dock, pt) => {
@@ -698,11 +733,16 @@ fn perform(hwnd: HWND, action: Action) {
             }
         }
         Action::Menu(entries, pt) => {
+            if reopen_blocked(3, pt.x) {
+                return;
+            }
             with_dock(|d| {
                 d.hover = None;
                 d.update_hover(None);
             });
-            if let Some(cmd) = show_menu(hwnd, &entries, pt) {
+            let cmd = show_menu(hwnd, &entries, pt);
+            note_closed(3, pt.x);
+            if let Some(cmd) = cmd {
                 run_cmd(hwnd, cmd);
             }
         }
@@ -944,7 +984,7 @@ impl Dock {
         unsafe {
             if on {
                 // It slides away once the cursor has left it.
-                SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 100, None);
+                SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 50, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_AUTOHIDE);
             }
@@ -968,7 +1008,7 @@ impl Dock {
         let dist = self.reserve_h() as f32;
         self.scene.slide(false, dist);
         if self.settings.autohide {
-            unsafe { SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 100, None) };
+            unsafe { SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 50, None) };
         }
     }
 
@@ -1018,11 +1058,22 @@ impl Dock {
         }
         if self.wants_up() {
             self.away_ticks = 0;
-        } else {
-            self.away_ticks += 1;
-            if self.away_ticks >= 4 {
-                self.conceal();
-            }
+            return;
+        }
+        // Just off the bar (a slip while aiming sideways, or into the label band): a grace
+        // period. Clearly gone: out of the way at once.
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (l, r) = (self.win.left as f32 + self.bar_l, self.win.left as f32 + self.bar_r);
+        let (x, y) = (pt.x as f32, pt.y as f32);
+        let dx = (l - x).max(x - r).max(0.0);
+        let dy = (self.win.top as f32 - y).max(0.0);
+        let near = dx.max(dy) <= self.s(48.0);
+        self.away_ticks += 1;
+        if !near || self.away_ticks >= 8 {
+            self.conceal();
         }
     }
 
@@ -1075,6 +1126,8 @@ impl Dock {
                 *k = wins.iter().map(|w| w.hwnd.0 as isize).collect();
             }
         });
+        // Badges and progress of windows that no longer exist.
+        crate::taskband::prune_dead();
         self.flashing.retain(|h| wins.iter().any(|w| w.hwnd.0 as isize == *h));
         self.foreground = unsafe { GetForegroundWindow() };
         self.flashing.remove(&(self.foreground.0 as isize));
@@ -1454,7 +1507,12 @@ impl Dock {
                     Indicator::None,
                 ),
             };
-            specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator });
+            // An app's badge: the overlay icon one of its windows set (ITaskbarList3).
+            let badge = match &it.kind {
+                Kind::App(i) => self.apps[*i].windows.iter().find_map(|w| crate::taskband::overlay(w.hwnd)).map(|h| h.0 as isize),
+                _ => None,
+            };
+            specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator, badge });
         }
         self.scene.instant = self.resize.is_some();
         let bar_h = self.s(self.bar_h());
@@ -2264,6 +2322,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_AUTOHIDE => {
                     with_dock(|d| d.on_autohide_tick());
                 }
+                TIMER_BUTTONS_CREATED => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_BUTTONS_CREATED);
+                    }
+                    let wins: Vec<isize> = KNOWN.with(|k| k.borrow().iter().copied().collect());
+                    let msg = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+                    for h in &wins {
+                        unsafe {
+                            let _ = SendNotifyMessageW(HWND(*h as _), msg, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    log!("taskband: sent TaskbarButtonCreated to {} windows", wins.len());
+                }
                 TIMER_REGION => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_REGION);
@@ -2329,7 +2400,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { SetTimer(Some(hwnd), TIMER_PREVIEW_HIDE, 220, None) };
             return LRESULT(0);
         }
-        tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS => {
+        tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS | crate::taskband::WM_APP_TASKBAND_CHANGED => {
             if with_dock(|d| {
                 d.layout();
                 d.redraw();
@@ -2505,8 +2576,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     with_dock(|d| d.set_autohide(!d.settings.autohide));
                     return LRESULT(0);
                 }
-                if wp.0 == 4 {
-                    // Preview of the first app with several windows (or any windows).
+                if wp.0 == 4 || wp.0 == 6 {
+                    // Preview of the first app with several windows (or any windows);
+                    // 6 also peeks at its first window.
                     with_dock(|d| {
                         let pick = (0..d.apps.len())
                             .max_by_key(|&i| d.apps[i].windows.len())
@@ -2519,6 +2591,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                     });
+                    if wp.0 == 6 {
+                        crate::preview::peek_first();
+                    }
                     return LRESULT(0);
                 }
                 let action = with_dock(|d| {

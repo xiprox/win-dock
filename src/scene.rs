@@ -54,11 +54,15 @@ pub struct ItemSpec {
     pub key: String,
     pub magnify: bool,
     pub indicator: Indicator,
+    /// An app's overlay badge (ITaskbarList3::SetOverlayIcon): an HICON the taskband owns.
+    pub badge: Option<isize>,
 }
 
 struct ItemVis {
     slot: ContainerVisual,
     sprite: SpriteVisual,
+    badge: SpriteVisual,
+    badge_key: Option<isize>,
     dot: SpriteVisual,
     dot_geom: CompositionRoundedRectangleGeometry,
     key: String,
@@ -110,6 +114,8 @@ fn enable_backdrop(hwnd: HWND) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
         let corner = DWMWCP_DONOTROUND.0;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+        // Stay on screen while a window is peeked at from a preview.
+        let _ = DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
     }
 }
 
@@ -342,6 +348,10 @@ impl Scene {
                 slot.SetOffset(Vector3 { X: spec.l, Y: spec.t, Z: 0.0 })?;
                 slot.SetOpacity(0.0)?;
                 let sprite = c.CreateSpriteVisual()?;
+                // The badge rides on the icon, so presses and drags carry it along.
+                let badge = c.CreateSpriteVisual()?;
+                badge.SetOpacity(0.0)?;
+                sprite.Children()?.InsertAtTop(&badge)?;
                 let dot = c.CreateSpriteVisual()?;
                 let dot_geom = c.CreateRoundedRectangleGeometry()?;
                 dot.SetClip(&c.CreateGeometricClipWithGeometry(&dot_geom)?)?;
@@ -362,6 +372,8 @@ impl Scene {
                     ItemVis {
                         slot,
                         sprite,
+                        badge,
+                        badge_key: None,
                         dot,
                         dot_geom,
                         key: String::new(),
@@ -396,7 +408,28 @@ impl Scene {
                 self.apply_content(spec, w, hgt)?;
             }
 
+            // The overlay badge: top-right of the icon, reaching a little past its corner.
+            let badge_changed = {
+                let iv = &self.items[&spec.id];
+                iv.badge_key != spec.badge || iv.size != (w, hgt)
+            };
+            if badge_changed {
+                let bs = (w * 0.45).round().max(12.0);
+                let surf = spec.badge.and_then(|h| self.g.hicon(HICON(h as _), bs));
+                let iv = &self.items[&spec.id];
+                match surf {
+                    Some(s) => {
+                        iv.badge.SetBrush(&s.brush)?;
+                        iv.badge.SetSize(Vector2 { X: bs, Y: bs })?;
+                        iv.badge.SetOffset(Vector3 { X: (w - bs * 0.72).round(), Y: (-bs * 0.28).round(), Z: 0.0 })?;
+                        iv.badge.SetOpacity(1.0)?;
+                    }
+                    None => iv.badge.SetOpacity(0.0)?,
+                }
+            }
+
             let iv = self.items.get_mut(&spec.id).unwrap();
+            iv.badge_key = spec.badge;
             let size_changed = iv.size != (w, hgt);
             iv.key = spec.key.clone();
             iv.size = (w, hgt);

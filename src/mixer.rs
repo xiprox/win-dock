@@ -395,6 +395,12 @@ fn on_icon(s: &State, i: usize, x: f32, y: f32) -> bool {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        let hit = MIXER.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().filter(|s| s.card.hwnd == hwnd).map(|s| popup::hit_test(&s.card, hwnd, lp))));
+        if let Some(r) = hit {
+            return r;
+        }
+    }
     let handled = MIXER.with(|m| {
         let Ok(mut guard) = m.try_borrow_mut() else { return false };
         let Some(s) = guard.as_mut() else { return false };

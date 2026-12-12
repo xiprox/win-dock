@@ -132,6 +132,11 @@ fn row_at(s: &State, x: f32, y: f32) -> Option<usize> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        if let Some(r) = MENU.with(|m| m.try_borrow().ok().and_then(|m| m.as_ref().filter(|s| s.card.hwnd == hwnd).map(|s| popup::hit_test(&s.card, hwnd, lp)))) {
+            return r;
+        }
+    }
     let handled = MENU.with(|m| {
         let Ok(mut guard) = m.try_borrow_mut() else { return false };
         let Some(s) = guard.as_mut() else { return false };

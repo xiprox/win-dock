@@ -195,8 +195,28 @@ fn explorer_tray() -> HWND {
 /// with E_NOTIMPL without it. WPF turns that into a fatal startup error (SPAD.neXt crashed
 /// on every launch). Pointing it at explorer's real taskband sends every taskbar-button
 /// call (progress, overlay badges, thumbnail buttons) straight to explorer.
-const MIRRORED_PROPS: [windows::core::PCWSTR; 8] = [
-    w!("TaskbandHWND"),
+/// Our taskband window (taskband.rs), named in TaskbandHWND instead of explorer's.
+static OUR_TASKBAND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Makes ITaskbarList calls (badges, progress...) come to `band` from now on.
+pub fn set_taskband(band: HWND) {
+    OUR_TASKBAND.store(band.0 as isize, Ordering::SeqCst);
+    let ours = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
+    if let Some(h) = ours {
+        mirror_props(h);
+    }
+}
+
+/// Explorer's own taskband window, where everything is passed on to.
+pub fn explorer_taskband() -> HWND {
+    let explorer = explorer_tray();
+    if explorer.is_invalid() {
+        return HWND::default();
+    }
+    unsafe { HWND(GetPropW(explorer, w!("TaskbandHWND")).0) }
+}
+
+const MIRRORED_PROPS: [windows::core::PCWSTR; 7] = [
     w!("TaskbarMonitor"),
     w!("TaskbarDPI_AllTaskbars"),
     w!("TaskbarDPI_Deskband"),
@@ -221,12 +241,25 @@ fn mirror_props(ours: HWND) {
             }
         }
     }
+    // The taskband: ours if the dock runs one, else explorer's (ITaskbarList::HrInit fails
+    // without one: SPAD.neXt crashed on that).
+    let band = match OUR_TASKBAND.load(Ordering::SeqCst) {
+        0 => unsafe { GetPropW(explorer, w!("TaskbandHWND")) },
+        h => HANDLE(h as _),
+    };
+    unsafe {
+        if band.is_invalid() {
+            let _ = RemovePropW(ours, w!("TaskbandHWND"));
+        } else if GetPropW(ours, w!("TaskbandHWND")) != band {
+            let _ = SetPropW(ours, w!("TaskbandHWND"), Some(band));
+        }
+    }
 }
 
 fn remove_props(ours: HWND) {
-    for name in MIRRORED_PROPS {
+    for name in MIRRORED_PROPS.iter().chain(std::iter::once(&w!("TaskbandHWND"))) {
         unsafe {
-            let _ = RemovePropW(ours, name);
+            let _ = RemovePropW(ours, *name);
         }
     }
 }

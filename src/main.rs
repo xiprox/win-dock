@@ -19,6 +19,7 @@ mod preview;
 mod scene;
 mod settings;
 mod status;
+mod taskband;
 mod taskbar;
 mod tray;
 mod traycfg;
@@ -75,8 +76,9 @@ fn main() {
             Some("menu") => 3,
             Some("preview") => 4,
             Some("autohide") => 5,
+            Some("peek") => 6,
             _ => {
-                println!("--poke overflow|mixer|menu|preview|autohide");
+                println!("--poke overflow|mixer|menu|preview|autohide|peek");
                 return;
             }
         };

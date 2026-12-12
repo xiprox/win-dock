@@ -111,6 +111,22 @@ pub fn open(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, h: f32, anchor: P
 /// Timer id a passive pop-up uses to close itself (pop-up wndprocs treat it as "done").
 pub const PASSIVE_TIMER: usize = 0xC105E;
 
+/// WM_NCHITTEST for a pop-up: the card is the window, the shadow margin round it lets
+/// the mouse through to the dock underneath (same thread, which is all HTTRANSPARENT
+/// reaches). The margin overlaps the top of the dock: without this, a click on the upper
+/// half of the volume icon landed on the mixer's margin instead.
+pub fn hit_test(card: &Card, hwnd: HWND, lp: LPARAM) -> LRESULT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let x = (lp.0 & 0xffff) as i16 as i32 - r.left;
+    let y = ((lp.0 >> 16) & 0xffff) as i16 as i32 - r.top;
+    let (l, t, rr, b) = card.rect;
+    let on_card = (x as f32) >= l && (x as f32) < rr && (y as f32) >= t && (y as f32) < b;
+    LRESULT(if on_card { HTCLIENT as isize } else { HTTRANSPARENT as isize })
+}
+
 fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual)> {
     let c = g.c.clone();
     let (target, root) = g.target(hwnd)?;
