@@ -26,7 +26,8 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
   Scroll or use the arrows to change months, and click the month's name to come back to today.
   A Notifications tile above the month opens Windows' notification center, and the count of unread notifications shows next to the clock.
 - **Start.**
-  Click Start or tap the Windows key, and the dock becomes a search bar, with a box of apps above it: your Start pins and every app, or, as you type, the apps that match.
+  Click Start or tap the Windows key, and the dock becomes a search bar, with a box of apps above it: your Start pins, or, as you type, the apps that match.
+  The button next to power lists every app instead, for clicking around.
   Enter opens the top match, and Ctrl+Enter opens it as administrator.
   Start learns from what you pick: open Chrome from "ch" once, and "ch" finds Chrome first after that.
   Right-click an app to pin it to Start or to the dock, and use the power button for lock, sleep, restart, and shut down.
