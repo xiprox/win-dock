@@ -36,6 +36,9 @@ struct State {
     icons: Vec<Option<HICON>>,
     keys: Vec<crate::tray::IconKey>,
     pids: Vec<u32>,
+    /// Each cell's icon, and whether its app has removed it since the pop-up opened.
+    sprites: Vec<Option<SpriteVisual>>,
+    gone: Vec<bool>,
     /// The app whose icon was right-clicked: clicks in its (menu) windows keep us open.
     menu_pid: Option<u32>,
     /// Whether the dock is currently showing the dragged icon's drop preview.
@@ -73,6 +76,38 @@ pub fn close() {
     });
 }
 
+/// The tray changed while the pop-up is open: icons their apps removed (an app quit from
+/// its own menu, opened from here) fade out of it, and their cells stop responding. The grid
+/// closes up the next time it opens.
+pub fn icons_changed() {
+    OVERFLOW.with(|m| {
+        let Ok(mut guard) = m.try_borrow_mut() else { return };
+        let Some(s) = guard.as_mut() else { return };
+        let now: Vec<crate::tray::IconKey> = crate::tray::icons().iter().filter(|i| !i.hidden).map(|i| i.key).collect();
+        for i in 0..s.keys.len() {
+            if s.gone[i] || now.contains(&s.keys[i]) {
+                continue;
+            }
+            s.gone[i] = true;
+            crate::log!("overflow: \"{}\" was removed while open, fading it out", s.tips[i]);
+            if let Some(v) = &s.sprites[i] {
+                let _ = (|| -> windows::core::Result<()> {
+                    let c = v.Compositor()?;
+                    let a = c.CreateScalarKeyFrameAnimation()?;
+                    a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &s.g.ease)?;
+                    a.SetDuration(crate::gfx::ts(140.0))?;
+                    v.StartAnimation(windows::core::h!("Opacity"), &a)
+                })();
+            }
+            if s.hover == Some(i) {
+                s.hover = None;
+                popup::place(&s.highlight, None);
+                show_tip(s, None);
+            }
+        }
+    });
+}
+
 /// `drop_zone`: the dock's rectangle on screen, where a dragged icon can be dropped.
 pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: RECT, drop_zone: RECT) -> Option<Choice> {
     if icons.is_empty() {
@@ -91,14 +126,13 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     let highlight = popup::highlight(g, &card.content, s).ok()?;
     let icon_px = px(20.0);
     let mut cells = Vec::new();
+    let mut sprites = Vec::new();
     for (i, icon) in icons.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
         let l = pad + c as f32 * cell;
         let t = pad + r as f32 * cell;
         cells.push((l, t, l + cell, t + cell));
-        if let Some(surf) = icon.hicon.and_then(|h| g.hicon(h, icon_px)) {
-            let _ = popup::sprite(g, &card.content, &surf, l + (cell - surf.w) / 2.0, t + (cell - surf.h) / 2.0);
-        }
+        sprites.push(icon.hicon.and_then(|h| g.hicon(h, icon_px)).and_then(|surf| popup::sprite(g, &card.content, &surf, l + (cell - surf.w) / 2.0, t + (cell - surf.h) / 2.0).ok()));
     }
     // The tooltip sits above the hovered icon (it may reach into the shadow margin).
     let tip = g.c.CreateSpriteVisual().ok()?;
@@ -113,6 +147,8 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         icons: icons.iter().map(|i| i.hicon).collect(),
         keys: icons.iter().map(|i| i.key).collect(),
         pids: icons.iter().map(|i| i.pid).collect(),
+        gone: vec![false; icons.len()],
+        sprites,
         menu_pid: None,
         over_dock: false,
         tip,
@@ -234,7 +270,7 @@ unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 fn cell_at(s: &State, x: f32, y: f32) -> Option<usize> {
     let (l, t, _, _) = s.card.rect;
     let (cx, cy) = (x - l, y - t);
-    s.cells.iter().position(|&(a, b, c, d)| cx >= a && cx < c && cy >= b && cy < d)
+    s.cells.iter().enumerate().position(|(i, &(a, b, c, d))| !s.gone[i] && cx >= a && cx < c && cy >= b && cy < d)
 }
 
 fn cursor() -> POINT {
