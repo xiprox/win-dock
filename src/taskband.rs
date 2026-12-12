@@ -48,6 +48,115 @@ thread_local! {
     static BAND: RefCell<Option<Band>> = const { RefCell::new(None) };
 }
 
+// ---- Badges kept across dock restarts ----------------------------------------------------
+//
+// An app sets its overlay once, when its state changes, and doesn't repeat it: one set before
+// the dock (re)started went to explorer, and "TaskbarButtonCreated" doesn't make Discord send it
+// again (measured 2026-12-12). So the dock keeps each badge's pixels in
+// <state>\overlays\<hwnd>.bin ([pid][width][height][BGRA rows], u32s little-endian) and takes
+// them back on start for windows that still exist in the same process.
+
+fn overlay_dir() -> std::path::PathBuf {
+    let d = crate::util::state_dir().join("overlays");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn overlay_file(win: isize) -> std::path::PathBuf {
+    overlay_dir().join(format!("{win:x}.bin"))
+}
+
+/// An icon's colour bitmap as top-down 32-bit BGRA rows.
+fn icon_pixels(icon: HICON) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(icon, &mut info).ok()?;
+        let free = |info: &ICONINFO| {
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+        };
+        let mut bm = BITMAP::default();
+        if info.hbmColor.is_invalid() || GetObjectW(info.hbmColor.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 {
+            free(&info);
+            return None;
+        }
+        let (w, h) = (bm.bmWidth.max(1) as u32, bm.bmHeight.max(1) as u32);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = GetDC(None);
+        let rows = GetDIBits(dc, info.hbmColor, 0, h, Some(px.as_mut_ptr() as _), &mut bmi, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        free(&info);
+        (rows > 0).then_some((w, h, px))
+    }
+}
+
+/// The reverse of `icon_pixels`.
+fn pixels_icon(w: u32, h: u32, px: &[u8]) -> Option<HICON> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len().min((w * h * 4) as usize));
+        let mask = CreateBitmap(w as i32, h as i32, 1, 1, None);
+        let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+fn save_overlay(win: isize, icon: HICON) {
+    let Some((w, h, px)) = icon_pixels(icon) else { return };
+    let pid = crate::util::window_pid(HWND(win as _));
+    let mut data = Vec::with_capacity(12 + px.len());
+    for v in [pid, w, h] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&px);
+    let _ = std::fs::write(overlay_file(win), data);
+}
+
+fn forget_overlay(win: isize) {
+    let _ = std::fs::remove_file(overlay_file(win));
+}
+
+/// The badges saved by an earlier run, for windows still open in the same process.
+fn load_overlays() -> HashMap<isize, HICON> {
+    let mut out = HashMap::new();
+    let Ok(dir) = std::fs::read_dir(overlay_dir()) else { return out };
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Some(win) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| isize::from_str_radix(s, 16).ok()) else { continue };
+        let restored = std::fs::read(&path).ok().and_then(|d| {
+            let u = |i: usize| -> Option<u32> { Some(u32::from_le_bytes(d.get(i * 4..i * 4 + 4)?.try_into().ok()?)) };
+            let (pid, w, h) = (u(0)?, u(1)?, u(2)?);
+            let alive = unsafe { IsWindow(Some(HWND(win as _))).as_bool() } && crate::util::window_pid(HWND(win as _)) == pid;
+            if !alive || d.len() < 12 + (w * h * 4) as usize {
+                return None;
+            }
+            pixels_icon(w, h, &d[12..])
+        });
+        match restored {
+            Some(icon) => {
+                out.insert(win, icon);
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    if !out.is_empty() {
+        log!("taskband: took back {} badge(s) from the last run", out.len());
+    }
+    out
+}
+
 pub fn start(notify: HWND) -> Option<HWND> {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
@@ -61,9 +170,8 @@ pub fn start(notify: HWND) -> Option<HWND> {
         };
         RegisterClassExW(&wc);
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MSTaskSwWClass"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None).ok()?;
-        BAND.with(|b| {
-            *b.borrow_mut() = Some(Band { hwnd, notify, overlays: HashMap::new(), progress: HashMap::new(), logged: HashSet::new() })
-        });
+        let overlays = load_overlays();
+        BAND.with(|b| *b.borrow_mut() = Some(Band { hwnd, notify, overlays, progress: HashMap::new(), logged: HashSet::new() }));
         log!("taskband: our taskband window is {:x}", hwnd.0 as usize);
         Some(hwnd)
     }
@@ -100,6 +208,7 @@ pub fn prune_dead() {
         b.overlays.retain(|k, h| {
             let keep = alive(k);
             if !keep {
+                forget_overlay(*k);
                 unsafe {
                     let _ = DestroyIcon(*h);
                 }
@@ -119,8 +228,14 @@ fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM) -> bool {
             // The caller may free its icon right after the call: keep a copy.
             let copy = if icon.is_invalid() { None } else { unsafe { CopyIcon(icon).ok() } };
             let old = match copy {
-                Some(c) => b.overlays.insert(win, c),
-                None => b.overlays.remove(&win),
+                Some(c) => {
+                    save_overlay(win, c);
+                    b.overlays.insert(win, c)
+                }
+                None => {
+                    forget_overlay(win);
+                    b.overlays.remove(&win)
+                }
             };
             if let Some(o) = old {
                 unsafe {
