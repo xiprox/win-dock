@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/xiprox/win-dock/compare/v0.2.0...v0.3.0) (2026-12-12)
+
+
+### Features
+
+* a dot on Start while an update is waiting ([dabb329](https://github.com/xiprox/win-dock/commit/dabb329c4f09c592beffcfd528f0ce36c1bfc2d2))
+* an installer, automatic updates, and starting with Windows ([bc350ea](https://github.com/xiprox/win-dock/commit/bc350ea642024856f47e080798cf1fabbc71d49b))
+
+
+### Bug Fixes
+
+* an icon an app removes leaves the open tray overflow at once ([ce5af4e](https://github.com/xiprox/win-dock/commit/ce5af4e88a99c30b3ef6639a5a2e1c6a3f051ca1))
+* the dock no longer hides for explorer's own invisible windows ([1bf2a8e](https://github.com/xiprox/win-dock/commit/1bf2a8e1d2ab2a7727eb5c50ebfd7130d6b87f2a))
+
 ## [0.2.0](https://github.com/xiprox/win-dock/compare/v0.1.0...v0.2.0) (2026-12-12)
 
 
