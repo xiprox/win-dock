@@ -128,6 +128,20 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         keep_on_deactivate: false,
     };
     let hwnd = state.card.hwnd;
+    // Apps ask the tray where their icon is (to place their menu); while we're open, it's
+    // here.
+    unsafe {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let (ox, oy) = (wr.left as f32 + state.card.rect.0, wr.top as f32 + state.card.rect.1);
+        let rects = state
+            .cells
+            .iter()
+            .zip(&state.keys)
+            .map(|(c, k)| (*k, RECT { left: (ox + c.0) as i32, top: (oy + c.1) as i32, right: (ox + c.2) as i32, bottom: (oy + c.3) as i32 }))
+            .collect();
+        crate::tray::set_overflow_rects(rects);
+    }
     OVERFLOW.with(|m| *m.borrow_mut() = Some(state));
     // While open, watch for clicks elsewhere (the pop-up may not be the active window
     // while an icon's menu is up, so losing focus can't be the only way to notice).
@@ -142,6 +156,7 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         }
     }
     let state = OVERFLOW.with(|m| m.borrow_mut().take());
+    crate::tray::set_overflow_rects(Vec::new());
     crate::ghost::hide();
     unsafe {
         let _ = DestroyWindow(hwnd);
@@ -169,7 +184,7 @@ fn show_tip(s: &mut State, idx: Option<usize>) {
     let h = (l.h + 8.0 * sc).round();
     if let Some(surf) = s.g.surface(w, h, |dc| {
         Gfx::fill_round(dc, rect(0.0, 0.0, w, h), 6.0 * sc, Rgba(0.08, 0.08, 0.10, 0.96));
-        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, h - 0.5), 6.0 * sc - 0.5, Rgba(1.0, 1.0, 1.0, 0.12), 1.0);
+        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, h - 0.5), 6.0 * sc - 0.5, Rgba(1.0, 1.0, 1.0, crate::gfx::EDGE_FLAT), 1.0);
         Gfx::draw_layout(dc, &l, pad, ((h - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 0.95));
     }) {
         let (cl, ct, cr, _) = s.cells[i];

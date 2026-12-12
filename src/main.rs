@@ -7,6 +7,7 @@
 //!   rust-dock --restore       bring the taskbar back after the dock was killed
 
 mod dock;
+mod droptarget;
 mod gfx;
 mod ghost;
 mod menu;
@@ -16,6 +17,7 @@ mod pins;
 mod popup;
 mod preview;
 mod scene;
+mod settings;
 mod status;
 mod taskbar;
 mod tray;
@@ -72,8 +74,9 @@ fn main() {
             Some("mixer") => 2,
             Some("menu") => 3,
             Some("preview") => 4,
+            Some("autohide") => 5,
             _ => {
-                println!("--poke overflow|mixer|menu|preview");
+                println!("--poke overflow|mixer|menu|preview|autohide");
                 return;
             }
         };

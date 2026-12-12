@@ -11,7 +11,10 @@ use windows::Foundation::{Size, TimeSpan};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionGraphicsDevice, CompositionSurfaceBrush, Compositor, ContainerVisual, CubicBezierEasingFunction};
+use windows::UI::Composition::{
+    CompositionGraphicsDevice, CompositionLinearGradientBrush, CompositionMappingMode, CompositionSurfaceBrush, Compositor, ContainerVisual,
+    CubicBezierEasingFunction,
+};
 use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -57,6 +60,12 @@ pub struct TextLayout {
     pub w: f32,
     pub h: f32,
 }
+
+/// Hairline edges on the dock and every card: white at these alphas, top to bottom.
+pub const EDGE_TOP: f32 = 0.08;
+pub const EDGE_BOTTOM: f32 = 0.03;
+/// Small labels and tooltips, drawn into one surface: a flat edge.
+pub const EDGE_FLAT: f32 = 0.065;
 
 pub fn ts(ms: f32) -> TimeSpan {
     TimeSpan { Duration: (ms * 10_000.0) as i64 }
@@ -154,6 +163,20 @@ impl Gfx {
         let root = self.c.CreateContainerVisual()?;
         t.SetRoot(&root)?;
         Ok((t, root))
+    }
+
+    /// The brush for a hairline edge: white, a little stronger at the top than at the
+    /// bottom (light from above), so it reads as the shape's edge rather than an outline.
+    /// `height` is the shape's height in the brush's (shape visual's) coordinates.
+    pub fn edge_brush(&self, top: f32, bottom: f32, height: f32) -> Result<CompositionLinearGradientBrush> {
+        let b = self.c.CreateLinearGradientBrush()?;
+        b.SetMappingMode(CompositionMappingMode::Absolute)?;
+        b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        b.SetEndPoint(Vector2 { X: 0.0, Y: height.max(1.0) })?;
+        let stops = b.ColorStops()?;
+        stops.Append(&self.c.CreateColorGradientStopWithOffsetAndColor(0.0, Rgba(1.0, 1.0, 1.0, top).ui())?)?;
+        stops.Append(&self.c.CreateColorGradientStopWithOffsetAndColor(1.0, Rgba(1.0, 1.0, 1.0, bottom).ui())?)?;
+        Ok(b)
     }
 
     /// A w×h surface drawn once with Direct2D.

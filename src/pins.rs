@@ -234,9 +234,15 @@ const APPS_FOLDER: &str = "::{4234D49B-0245-4DF3-B780-3893943456E1}\\";
 
 fn entry_from_pidl(pidl: &[u8]) -> Option<String> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromIDList};
+    let item: IShellItem = unsafe { SHCreateItemFromIDList(pidl.as_ptr() as *const ITEMIDLIST).ok()? };
+    entry_from_item(&item)
+}
+
+/// A pins.txt entry for a shell item: an AppsFolder app (`app:<id>`) or a file path.
+pub fn entry_from_item(item: &windows::Win32::UI::Shell::IShellItem) -> Option<String> {
+    use windows::Win32::UI::Shell::SIGDN_DESKTOPABSOLUTEPARSING;
     unsafe {
-        let item: IShellItem = SHCreateItemFromIDList(pidl.as_ptr() as *const ITEMIDLIST).ok()?;
         let p = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
         let s = crate::util::from_pwstr(p);
         CoTaskMemFree(Some(p.0 as _));
@@ -244,7 +250,7 @@ fn entry_from_pidl(pidl: &[u8]) -> Option<String> {
             return Some(format!("app:{}", &s[APPS_FOLDER.len()..]));
         }
         if s.is_empty() || s.starts_with("::") {
-            log!("pins: skipped a taskbar pin the dock can't use: {s}");
+            log!("pins: skipped an item the dock can't pin: {s}");
             return None;
         }
         // A file path (C:\..., \\server\...) is a shortcut or exe; anything else is the

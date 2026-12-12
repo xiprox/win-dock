@@ -25,7 +25,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_HIDE, SW_SHOWNORMAL, WM_APP};
 use windows::core::{PCWSTR, w};
 
 use crate::util::{from_wide, wide};
@@ -252,6 +252,41 @@ pub fn open_notification_center_uri() -> bool {
 
 pub fn open_start_menu() {
     press_combo(&[VK_LWIN]);
+}
+
+/// The Run dialog (Win+R).
+pub fn open_run() {
+    press_combo(&[VK_LWIN, VK_R]);
+}
+
+// ---- Power (the Win+X menu's "Shut down or sign out") ------------------------------------
+
+fn run_hidden(exe: &str, args: &str) {
+    let (e, a) = (wide(exe), wide(args));
+    crate::log!("status: {exe} {args}");
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(e.as_ptr()), PCWSTR(a.as_ptr()), None, SW_HIDE);
+    }
+}
+
+pub fn sleep() {
+    crate::log!("status: sleep");
+    unsafe {
+        let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+    }
+}
+
+pub fn restart() {
+    run_hidden("shutdown.exe", "/r /t 0");
+}
+
+/// Like Start's Shut down: a hybrid shutdown, so fast startup still works.
+pub fn shut_down() {
+    run_hidden("shutdown.exe", "/s /hybrid /t 0");
+}
+
+pub fn sign_out() {
+    run_hidden("shutdown.exe", "/l");
 }
 
 pub fn open_sound_settings() {

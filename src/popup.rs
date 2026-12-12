@@ -148,7 +148,7 @@ fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, margin: f32, s: f32) -> Resu
     border_geom.SetSize(Vector2 { X: cw - 1.0, Y: ch - 1.0 })?;
     border_geom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
     let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
-    border.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.12).ui())?)?;
+    border.SetStrokeBrush(&g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, ch)?)?;
     border.SetStrokeThickness(1.0)?;
     tint.Shapes()?.Append(&border)?;
     card.Children()?.InsertAtTop(&tint)?;

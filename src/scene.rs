@@ -32,7 +32,8 @@ pub enum Indicator {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Content {
-    Start,
+    /// `unit`: the scale the logo is drawn at (DPI times the dock size).
+    Start { unit: f32 },
     App { sources: Vec<String>, hicon: Option<isize>, letter: String },
     Tray { hicon: Option<isize> },
     Glyph { glyph: String, alpha: f32 },
@@ -80,8 +81,13 @@ pub struct Scene {
     light: PointLight,
     light_on: bool,
     items_root: ContainerVisual,
+    slide: ContainerVisual,
+    hidden: bool,
+    /// Layout changes apply at once instead of gliding (while the dock is being resized).
+    pub instant: bool,
     bar_geom: CompositionRoundedRectangleGeometry,
     border_geom: CompositionRoundedRectangleGeometry,
+    edge: CompositionLinearGradientBrush,
     bar_known: bool,
     highlight: SpriteVisual,
     highlight_on: bool,
@@ -132,7 +138,8 @@ impl Scene {
         let border_geom = c.CreateRoundedRectangleGeometry()?;
         border_geom.SetCornerRadius(Vector2 { X: 18.0 * scale - 0.5, Y: 18.0 * scale - 0.5 })?;
         let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
-        border.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.14).ui())?)?;
+        let edge = g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, 62.0 * scale)?;
+        border.SetStrokeBrush(&edge)?;
         border.SetStrokeThickness(1.0)?;
         tint.Shapes()?.Append(&border)?;
 
@@ -148,7 +155,11 @@ impl Scene {
         highlight.SetClip(&c.CreateGeometricClipWithGeometry(&hl_geom)?)?;
 
         let items_root = c.CreateContainerVisual()?;
-        let kids = root.Children()?;
+        // Everything on the bar rides on one container, which auto-hide slides off the
+        // bottom of the screen.
+        let slide = c.CreateContainerVisual()?;
+        root.Children()?.InsertAtTop(&slide)?;
+        let kids = slide.Children()?;
         kids.InsertAtTop(&backdrop)?;
         kids.InsertAtTop(&tint)?;
         kids.InsertAtTop(&highlight)?;
@@ -200,8 +211,12 @@ impl Scene {
             light,
             light_on: false,
             items_root,
+            slide,
+            hidden: false,
+            instant: false,
             bar_geom,
             border_geom,
+            edge,
             bar_known: false,
             highlight,
             highlight_on: false,
@@ -222,6 +237,21 @@ impl Scene {
         let size = Vector2 { X: w, Y: h };
         let _ = self.backdrop.SetSize(size);
         let _ = self.tint.SetSize(size);
+    }
+
+    /// Auto-hide: slides the whole bar down by `distance` (off the screen) or back up.
+    pub fn slide(&mut self, hidden: bool, distance: f32) {
+        if hidden == self.hidden {
+            return;
+        }
+        self.hidden = hidden;
+        let _ = (|| -> Result<()> {
+            let a = self.g.c.CreateVector3KeyFrameAnimation()?;
+            let y = if hidden { distance } else { 0.0 };
+            a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 0.0, Y: y, Z: 0.0 }, &self.g.ease)?;
+            a.SetDuration(ts(if hidden { 240.0 } else { 190.0 }))?;
+            self.slide.StartAnimation(h!("Offset"), &a)
+        })();
     }
 
     /// Moves the icon light to the cursor (None: dim it out).
@@ -286,11 +316,15 @@ impl Scene {
         let size = Vector2 { X: bar.2 - bar.0, Y: bar.3 - bar.1 };
         let b_off = Vector2 { X: off.X + 0.5, Y: off.Y + 0.5 };
         let b_size = Vector2 { X: size.X - 1.0, Y: size.Y - 1.0 };
-        if !self.bar_known {
-            self.bar_geom.SetOffset(off)?;
-            self.bar_geom.SetSize(size)?;
-            self.border_geom.SetOffset(b_off)?;
-            self.border_geom.SetSize(b_size)?;
+        self.edge.SetStartPoint(Vector2 { X: 0.0, Y: bar.1 })?;
+        self.edge.SetEndPoint(Vector2 { X: 0.0, Y: bar.3.max(bar.1 + 1.0) })?;
+        if !self.bar_known || self.instant {
+            for (g, o, s) in [(&self.bar_geom, off, size), (&self.border_geom, b_off, b_size)] {
+                g.StopAnimation(h!("Offset"))?;
+                g.StopAnimation(h!("Size"))?;
+                g.SetOffset(o)?;
+                g.SetSize(s)?;
+            }
             self.bar_known = true;
         } else {
             self.bar_geom.StartAnimation(h!("Offset"), &self.vec2(off, 260.0)?)?;
@@ -340,7 +374,19 @@ impl Scene {
                     },
                 );
             }
-            self.items[&spec.id].slot.SetOffset(Vector3 { X: spec.l, Y: spec.t, Z: 0.0 })?;
+            {
+                let slot = &self.items[&spec.id].slot;
+                let to = Vector3 { X: spec.l, Y: spec.t, Z: 0.0 };
+                if self.instant {
+                    // No glide: the slot follows the resize drag exactly.
+                    slot.SetImplicitAnimations(None::<&ImplicitAnimationCollection>)?;
+                    slot.StopAnimation(h!("Offset"))?;
+                    slot.SetOffset(to)?;
+                    slot.SetImplicitAnimations(&self.implicit)?;
+                } else {
+                    slot.SetOffset(to)?;
+                }
+            }
 
             let needs_content = {
                 let iv = &self.items[&spec.id];
@@ -415,7 +461,7 @@ impl Scene {
             sprite.SetBrush(&s.brush)?;
             let (sw, sh) = match spec.content {
                 // Icons fill their box (the surface is oversampled for magnification).
-                Content::Start | Content::App { .. } => (w, hgt),
+                Content::Start { .. } | Content::App { .. } => (w, hgt),
                 Content::Tray { .. } => {
                     let t = (18.0 * self.scale).round();
                     (t, t)
@@ -470,10 +516,10 @@ impl Scene {
         let s = self.scale;
         let white = Rgba(1.0, 1.0, 1.0, 0.95);
         let surface = match &spec.content {
-            Content::Start => {
+            Content::Start { unit } => {
                 // Four squares at exact pixel size (the item box is the logo itself), so
                 // the edges are crisp and the spacing dock.rs computed holds exactly.
-                let (sq, gap) = crate::dock::start_logo_parts(s);
+                let (sq, gap) = crate::dock::start_logo_parts(*unit);
                 let px = sq * 2.0 + gap;
                 let blue = Rgba(0.36, 0.68, 1.0, 1.0);
                 self.g.surface(px, px, |dc| {
@@ -685,7 +731,7 @@ impl Scene {
                     let hh = (l.h + 10.0 * s).round();
                     if let Some(surf) = self.g.surface(w, hh, |dc| {
                         Gfx::fill_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(0.11, 0.11, 0.13, 0.94));
-                        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(1.0, 1.0, 1.0, 0.14), 1.0);
+                        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, hh - 0.5), 7.0 * s, Rgba(1.0, 1.0, 1.0, crate::gfx::EDGE_FLAT), 1.0);
                         Gfx::draw_layout(dc, &l, pad, ((hh - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 1.0));
                     }) {
                         self.label.SetBrush(&surf.brush)?;

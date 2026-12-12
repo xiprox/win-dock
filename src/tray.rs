@@ -100,6 +100,10 @@ struct Tray {
     icons: Vec<TrayIcon>,
     serial: u64,
     rects: Vec<(IconKey, RECT)>,
+    /// Cells of the overflow pop-up while it's open (screen coordinates).
+    overflow_rects: Vec<(IconKey, RECT)>,
+    /// The overflow chevron: the answer for icons that are in neither (hidden ones).
+    fallback_rect: Option<RECT>,
 }
 
 thread_local! {
@@ -287,6 +291,8 @@ pub fn start(notify: HWND, host_rect: RECT, broadcast: bool) -> Option<HWND> {
                 icons: Vec::new(),
                 serial: 0,
                 rects: Vec::new(),
+                overflow_rects: Vec::new(),
+                fallback_rect: None,
             })
         });
         mirror_props(hwnd);
@@ -329,6 +335,29 @@ pub fn broadcast_taskbar_created() {
     log!("tray: broadcast TaskbarCreated");
 }
 
+/// Runs `f` with explorer's taskbar first in line for FindWindow("Shell_TrayWnd"), so the
+/// dock's own SHAppBarMessage calls reach explorer directly. Through our window they lose
+/// their rectangle: SHAppBarMessage passes QUERYPOS/SETPOS rectangles in shared memory
+/// tied to the first Shell_TrayWnd's process (ours), which explorer can't open, so the
+/// dock registered but never reserved its band.
+pub fn explorer_first<R>(f: impl FnOnce() -> R) -> R {
+    let ours = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
+    if let Some(h) = ours {
+        unsafe {
+            let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let first = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+            if first == h {
+                crate::log!("tray: explorer_first: still first in line, the appbar call goes through us");
+            }
+        }
+    }
+    let r = f();
+    if ours.is_some() {
+        reassert_topmost();
+    }
+    r
+}
+
 pub fn reassert_topmost() {
     let hwnd = TRAY.with(|t| t.try_borrow().ok().and_then(|t| t.as_ref().map(|t| t.hwnd)));
     if let Some(hwnd) = hwnd {
@@ -353,9 +382,22 @@ pub fn icons() -> Vec<TrayIcon> {
     TRAY.with(|t| t.borrow().as_ref().map(|t| t.icons.clone()).unwrap_or_default())
 }
 
-pub fn set_rects(rects: Vec<(IconKey, RECT)>) {
+/// Where the overflow pop-up shows its icons, while it's open (empty when it closes).
+pub fn set_overflow_rects(rects: Vec<(IconKey, RECT)>) {
+    TRAY.with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            if let Some(t) = t.as_mut() {
+                t.overflow_rects = rects;
+            }
+        }
+    });
+}
+
+/// Icons in the dock, and the chevron (the rectangle for icons in the overflow).
+pub fn set_rects(rects: Vec<(IconKey, RECT)>, chevron: Option<RECT>) {
     TRAY.with(|t| {
         if let Some(t) = t.borrow_mut().as_mut() {
+            t.fallback_rect = chevron;
             t.rects = rects;
         }
     });
@@ -605,13 +647,19 @@ fn handle_icon_rect(cds: &COPYDATASTRUCT) -> isize {
             u16::from_le_bytes(bytes[guid_off + 6..guid_off + 8].try_into().ok()?),
             bytes[guid_off + 8..guid_off + 16].try_into().ok()?,
         );
-        t.rects
+        let is_it = |k: &IconKey| match k {
+            IconKey::Guid(g) => guid != 0 && *g == gkey.to_u128(),
+            IconKey::Id(h, u) => *h == hwnd.0 as isize && *u == uid,
+        };
+        // In the open overflow, in the dock, or else (a known icon, hidden in the overflow)
+        // the chevron, as Windows answers for hidden icons. Apps built on the tray-icon
+        // crate ignore every click on an icon whose rectangle they can't get.
+        t.overflow_rects
             .iter()
-            .find(|(k, _)| match k {
-                IconKey::Guid(g) => guid != 0 && *g == gkey.to_u128(),
-                IconKey::Id(h, u) => *h == hwnd.0 as isize && *u == uid,
-            })
+            .chain(t.rects.iter())
+            .find(|(k, _)| is_it(k))
             .map(|(_, r)| *r)
+            .or_else(|| t.icons.iter().any(|i| is_it(&i.key)).then_some(t.fallback_rect).flatten())
     });
     log!(
         "tray: icon-rect query message={message} hwnd={:x} uid={uid} -> {:?}",
@@ -654,6 +702,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     LRESULT(ok as isize)
                 }
                 3 => LRESULT(handle_icon_rect(cds)),
+                0 => {
+                    // Other apps' appbar calls. QUERYPOS (2), SETPOS (3) and GETTASKBARPOS (5)
+                    // carry a shared-memory handle explorer may not be able to open via us:
+                    // log them, to see whether that bites anyone.
+                    let abm = if cds.cbData >= 44 && !cds.lpData.is_null() {
+                        unsafe { std::ptr::read_unaligned((cds.lpData as *const u8).add(40) as *const u32) }
+                    } else {
+                        u32::MAX
+                    };
+                    let r = forward(msg, wp, lp);
+                    if matches!(abm, 2 | 3 | 5) {
+                        crate::log!("tray: forwarded appbar message {abm} ({} bytes) -> {}", cds.cbData, r.0);
+                    }
+                    r
+                }
                 _ => forward(msg, wp, lp),
             }
         }

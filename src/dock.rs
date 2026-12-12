@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn};
 use windows::Win32::Storage::EnhancedStorage::PKEY_FileDescription;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,6 +31,7 @@ use crate::log;
 use crate::menu::{self, MenuItem};
 use crate::pins::{self, Pin};
 use crate::scene::{Content, Indicator, ItemSpec, Scene};
+use crate::settings::{self, Settings};
 use crate::status::{self, Net};
 use crate::taskbar::{self, TaskbarHider};
 use crate::tray::{self, IconKey, TrayMouse};
@@ -51,17 +52,27 @@ const TIMER_REBROADCAST: usize = 12;
 const TIMER_INPUT_RETRY: usize = 13;
 const TIMER_RELAYOUT: usize = 14;
 const TIMER_LABEL_HIDE: usize = 15;
-const TIMER_PREVIEW_SHOW: usize = 16;
 const TIMER_PREVIEW_HIDE: usize = 17;
+/// Auto-hide: checks every 100 ms whether the revealed dock can slide away.
+const TIMER_AUTOHIDE: usize = 18;
+/// Auto-hide: the slide-out is over, shrink the mouse area to the screen-edge strip.
+const TIMER_CONCEALED: usize = 19;
+/// Logs the work area a moment after the appbar changed (it can update late).
+const TIMER_WORKAREA_LOG: usize = 20;
+/// The bar finished gliding narrower: shrink the mouse area to match.
+const TIMER_REGION: usize = 21;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
 
-// Logical sizes (multiplied by the DPI scale).
-const ICON: f32 = 40.0;
-const PAD_TOP: f32 = 12.0; // room for magnified icons to grow into
+// Logical sizes (multiplied by the DPI scale). The app icon size is a setting
+// (settings.icon, 40 by default), changed by dragging the dock's top edge.
+const PAD_TOP: f32 = 12.0;
 const PAD_BOTTOM: f32 = 10.0; // room for the running indicator
-const BAR_H: f32 = ICON + PAD_TOP + PAD_BOTTOM;
+/// Height of the status items (network, volume, clock): fixed, whatever the icon size.
+const STATUS_H: f32 = 40.0;
+/// The strip along the bar's top edge that resizes the dock.
+const RESIZE_GRIP: f32 = 5.0;
 const SIDE: f32 = 14.0;
 const GAP: f32 = 14.0;
 const MARGIN: f32 = 8.0;
@@ -171,7 +182,11 @@ enum Cmd {
     Pin(String),
     Unpin(String),
     Run(fn()),
+    /// Launch elevated (UAC prompt), like "Terminal (Admin)".
+    Elevate(String),
     Mute,
+    ToggleAutohide,
+    ToggleLock,
     Quit,
 }
 
@@ -252,6 +267,22 @@ struct Dock {
     taskbar_created_msg: u32,
     names: HashMap<String, String>,
     signature: String,
+    settings: Settings,
+    /// Auto-hide: whether the dock is up (always true with auto-hide off).
+    revealed: bool,
+    /// Auto-hide: consecutive 100 ms checks with the cursor away from the dock.
+    away_ticks: u32,
+    /// The window's current mouse area (window coordinates): the bar, or the edge strip.
+    region: Option<(i32, i32, i32, i32)>,
+    /// Auto-hide: conceal() started the slide-out and it hasn't finished yet.
+    sliding_out: bool,
+    /// A top-edge resize in progress: the cursor's screen y and the icon size at the start.
+    resize: Option<(i32, f32)>,
+    /// Something pinnable is being dragged over the dock: the pin index where it would
+    /// land (a gap opens there).
+    pin_drop: Option<usize>,
+    /// Registered as an appbar (reserving its band): yes, unless auto-hide is on.
+    appbar: bool,
 }
 
 fn register_class(name: PCWSTR, proc: WNDPROC, hinst: HINSTANCE) {
@@ -348,6 +379,14 @@ pub fn run(opts: Options) {
             taskbar_created_msg: tray::taskbar_created_msg(),
             names: HashMap::new(),
             signature: String::new(),
+            settings: Settings::load(),
+            revealed: true,
+            away_ticks: 0,
+            region: None,
+            sliding_out: false,
+            resize: None,
+            pin_drop: None,
+            appbar: false,
         };
         let _ = ChangeWindowMessageFilterEx(hwnd, dock.taskbar_created_msg, MSGFLT_ALLOW, None);
         DOCK.with(|d| *d.borrow_mut() = Some(dock));
@@ -355,12 +394,17 @@ pub fn run(opts: Options) {
         with_dock(|d| {
             d.register_appbar();
             d.refresh_windows(true);
+            if d.settings.autohide {
+                // Up at start, then away once the cursor isn't on it.
+                SetTimer(Some(hwnd), TIMER_AUTOHIDE, 100, None);
+            }
         });
         if opts.tray {
             let host = with_dock(|d| d.bar_screen_rect()).unwrap_or_default();
             tray::start(hwnd, host, true);
         }
         let _ = RegisterShellHookWindow(hwnd);
+        crate::droptarget::register(hwnd);
         install_hooks();
         SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -401,6 +445,7 @@ fn shutdown() {
     let owners = tray::established_owners();
     tray::stop();
     let taskbar = with_dock(|d| {
+        crate::droptarget::revoke(d.hwnd);
         d.unregister_appbar();
         unsafe {
             let _ = DestroyWindow(d.overlay);
@@ -423,6 +468,64 @@ fn shutdown() {
 /// Called by the overflow pop-up while an icon is dragged: over the dock or not.
 pub fn drop_hover(key: Option<IconKey>) {
     with_dock(|d| d.set_tray_drop(key));
+}
+
+/// The drop target: something pinnable is being dragged at screen point (x, y). Opens a
+/// gap among the pinned apps where it would land. False if the dock can't take it now.
+pub fn pin_drag_over(x: i32, y: i32) -> bool {
+    with_dock(|d| {
+        if d.settings.autohide && !d.revealed {
+            d.reveal();
+        }
+        let _ = y;
+        let at = d.pin_insert_index((x - d.win.left) as f32);
+        if d.pin_drop != Some(at) {
+            if d.pin_drop.is_none() {
+                crate::preview::hide();
+                d.hover = None;
+                d.update_hover(None);
+            }
+            d.pin_drop = Some(at);
+            d.layout();
+            d.redraw();
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+pub fn pin_drag_leave() {
+    with_dock(|d| {
+        if d.pin_drop.take().is_some() {
+            d.layout();
+            d.redraw();
+        }
+    });
+}
+
+/// Pins what was dropped, in order, where the gap was. Something already pinned moves.
+pub fn pin_dropped(entries: Vec<String>) {
+    with_dock(|d| {
+        let mut at = d.pin_drop.take().unwrap_or(d.pins.len()).min(d.pins.len());
+        for e in entries {
+            let pin = pins::resolve(&e);
+            let existing = d.pins.iter().position(|p| p.entry.eq_ignore_ascii_case(&e) || p.id() == pin.id());
+            let pin = match existing {
+                Some(i) => {
+                    if i < at {
+                        at -= 1;
+                    }
+                    d.pins.remove(i)
+                }
+                None => pin,
+            };
+            log!("dock: pinned {} at {at}", pin.name);
+            d.pins.insert(at, pin);
+            at += 1;
+        }
+        pins::save(&d.pins);
+        d.refresh_windows(true);
+    });
 }
 
 pub fn emergency_restore() {
@@ -613,8 +716,24 @@ fn run_cmd(hwnd: HWND, cmd: Cmd) {
         Cmd::Close(h) => winlist::close(h),
         Cmd::CloseAll(v) => v.into_iter().for_each(winlist::close),
         Cmd::Run(f) => f(),
+        Cmd::Elevate(t) => {
+            let t = wide(&t);
+            log!("dock: launching elevated");
+            unsafe {
+                ShellExecuteW(None, w!("runas"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
+            }
+        }
         Cmd::Mute => {
             with_dock(|d| status::toggle_mute(&d.status));
+        }
+        Cmd::ToggleAutohide => {
+            with_dock(|d| d.set_autohide(!d.settings.autohide));
+        }
+        Cmd::ToggleLock => {
+            with_dock(|d| {
+                d.settings.locked = !d.settings.locked;
+                d.settings.save();
+            });
         }
         Cmd::Pin(entry) => {
             with_dock(|d| {
@@ -672,8 +791,19 @@ impl Dock {
         (v * self.scale).round()
     }
 
+    /// App icon size, logical pixels.
+    fn icon(&self) -> f32 {
+        self.settings.icon
+    }
+
+    /// Bar height, logical pixels.
+    fn bar_h(&self) -> f32 {
+        self.icon() + PAD_TOP + PAD_BOTTOM
+    }
+
+    /// The dock window's height: the bar plus the gap below it.
     fn reserve_h(&self) -> i32 {
-        self.s(BAR_H + MARGIN) as i32
+        self.s(self.bar_h() + MARGIN) as i32
     }
 
     /// The bar in screen coordinates (where the hidden fake taskbar window sits too).
@@ -681,35 +811,107 @@ impl Dock {
         RECT { left: self.mon.left, top: self.bar_bottom - self.reserve_h(), right: self.mon.right, bottom: self.bar_bottom }
     }
 
+    /// Reserves the dock's band as an appbar, so maximized windows stop above it. Not with
+    /// auto-hide: then the dock takes no space (a zero-height appbar doesn't work: Windows
+    /// keeps the old reservation), and it detects fullscreen apps itself.
     fn register_appbar(&mut self) {
-        let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APP_APPBAR, ..Default::default() };
-        unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+        if !self.settings.autohide {
+            let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, uCallbackMessage: WM_APP_APPBAR, ..Default::default() };
+            let r = tray::explorer_first(|| unsafe { SHAppBarMessage(ABM_NEW, &mut abd) });
+            log!("dock: appbar registered ({r})");
+            self.appbar = true;
+        }
         self.set_appbar_pos();
     }
 
     fn unregister_appbar(&mut self) {
+        if !self.appbar {
+            return;
+        }
         let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
-        unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) };
+        let r = tray::explorer_first(|| unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) });
+        log!("dock: appbar removed ({r})");
+        self.appbar = false;
     }
 
     fn set_appbar_pos(&mut self) {
         self.mon = primary_monitor();
-        let h = self.reserve_h();
-        let mut abd = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            uEdge: ABE_BOTTOM,
-            rc: RECT { left: self.mon.left, top: self.mon.bottom - h, right: self.mon.right, bottom: self.mon.bottom },
-            ..Default::default()
-        };
-        unsafe {
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.top = abd.rc.bottom - h;
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        if self.appbar {
+            let h = self.reserve_h();
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: self.hwnd,
+                uEdge: ABE_BOTTOM,
+                rc: RECT { left: self.mon.left, top: self.mon.bottom - h, right: self.mon.right, bottom: self.mon.bottom },
+                ..Default::default()
+            };
+            tray::explorer_first(|| unsafe {
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                abd.rc.top = abd.rc.bottom - h;
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
+            });
+            self.bar_bottom = abd.rc.bottom;
+        } else {
+            self.bar_bottom = self.mon.bottom;
         }
-        self.bar_bottom = abd.rc.bottom;
         self.place_window();
         tray::set_host_rect(self.bar_screen_rect());
+        log!(
+            "dock: {}, work area bottom {}",
+            if self.appbar { format!("reserving {} px", self.reserve_h()) } else { "reserving nothing (auto-hide)".into() },
+            work_area_bottom()
+        );
+        unsafe { SetTimer(Some(self.hwnd), TIMER_WORKAREA_LOG, 700, None) };
+    }
+
+    /// With auto-hide there's no appbar, so no ABN_FULLSCREENAPP: a game or video in
+    /// fullscreen is spotted here instead: the foreground window covers the dock's monitor
+    /// without a caption (a maximized window has one). Not the shell's "busy" state: that
+    /// also means a fullscreen app on another monitor.
+    fn fullscreen_in_front(&self) -> bool {
+        unsafe {
+            if SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_PRESENTATION_MODE) {
+                return true;
+            }
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || fg == self.hwnd {
+                return false;
+            }
+            let cls = class_name(fg);
+            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "RustDock" | "RustDockMenu" | "RustDockOverflow" | "RustDockMixer") {
+                return false;
+            }
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            if style & WS_CAPTION.0 == WS_CAPTION.0 {
+                return false;
+            }
+            let mut r = RECT::default();
+            let _ = GetWindowRect(fg, &mut r);
+            let m = self.mon;
+            r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        }
+    }
+
+    /// A fullscreen app came to the front (or went away): the dock steps out of its way.
+    fn set_fullscreen(&mut self, full: bool) {
+        if self.fullscreen == full {
+            return;
+        }
+        self.fullscreen = full;
+        log!("dock: fullscreen app {}", if full { "opened, hiding" } else { "closed, showing" });
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            if full {
+                let _ = ShowWindow(self.overlay, SW_HIDE);
+                self.overlay_visible = false;
+            }
+        }
+        if full {
+            crate::preview::hide();
+        } else {
+            self.place_window();
+            self.redraw();
+        }
     }
 
     fn place_window(&mut self) {
@@ -721,6 +923,147 @@ impl Dock {
             let _ = SetWindowPos(self.overlay, Some(HWND_TOPMOST), self.win.left, self.win.top - band, w, band, SWP_NOACTIVATE);
         }
         self.scene.resize(w as f32, h as f32);
+        self.apply_region();
+    }
+
+    // ---- Auto-hide ----------------------------------------------------------------------
+
+    fn set_autohide(&mut self, on: bool) {
+        self.settings.autohide = on;
+        self.settings.save();
+        if on {
+            self.unregister_appbar();
+            self.set_appbar_pos();
+        } else {
+            self.register_appbar();
+            if self.fullscreen && !self.fullscreen_in_front() {
+                self.set_fullscreen(false);
+            }
+        }
+        self.reveal();
+        unsafe {
+            if on {
+                // It slides away once the cursor has left it.
+                SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 100, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_AUTOHIDE);
+            }
+        }
+        self.layout();
+        self.redraw();
+    }
+
+    /// Slides the dock up (and gives it its full mouse area back).
+    fn reveal(&mut self) {
+        self.away_ticks = 0;
+        if self.revealed {
+            return;
+        }
+        self.revealed = true;
+        self.sliding_out = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CONCEALED);
+        }
+        self.apply_region();
+        let dist = self.reserve_h() as f32;
+        self.scene.slide(false, dist);
+        if self.settings.autohide {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_AUTOHIDE, 100, None) };
+        }
+    }
+
+    /// Slides the dock off the bottom of the screen; once it's gone, only a strip along the
+    /// screen edge (as wide as the bar) still takes the mouse, to bring it back.
+    fn conceal(&mut self) {
+        if !self.revealed || !self.settings.autohide {
+            return;
+        }
+        self.revealed = false;
+        self.hover = None;
+        self.update_hover(None);
+        self.scene.set_light(None);
+        crate::preview::hide();
+        let dist = self.reserve_h() as f32;
+        self.scene.slide(true, dist);
+        self.sliding_out = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_AUTOHIDE);
+            SetTimer(Some(self.hwnd), TIMER_CONCEALED, 260, None);
+        }
+    }
+
+    /// Whatever keeps a revealed auto-hide dock up: the cursor on the bar (or the strip
+    /// below it), an open pop-up or preview, a drag or resize.
+    fn wants_up(&self) -> bool {
+        if menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
+            return true;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (x, y) = ((pt.x - self.win.left) as f32, pt.y - self.win.top);
+        y >= 0 && pt.y < self.win.bottom && x >= self.bar_l && x <= self.bar_r
+    }
+
+    fn on_autohide_tick(&mut self) {
+        if !self.settings.autohide || !self.revealed || self.fullscreen {
+            return;
+        }
+        if self.fullscreen_in_front() {
+            // E.g. a game launched from the dock went fullscreen under the cursor.
+            self.conceal();
+            self.set_fullscreen(true);
+            return;
+        }
+        if self.wants_up() {
+            self.away_ticks = 0;
+        } else {
+            self.away_ticks += 1;
+            if self.away_ticks >= 4 {
+                self.conceal();
+            }
+        }
+    }
+
+    /// The window's mouse area. The window spans the monitor's width, but only the bar
+    /// (and the strip below it, down to the screen edge) takes the mouse: the rest of the
+    /// row is click-through to the desktop and windows behind. Concealed, it's a 2 px strip
+    /// at the screen edge under the bar (the slid-away content is outside the window anyway).
+    fn apply_region(&mut self) {
+        self.set_region(false);
+    }
+
+    fn set_region(&mut self, allow_shrink: bool) {
+        let h = self.win.bottom - self.win.top;
+        if h <= 0 || self.bar_r <= self.bar_l {
+            return;
+        }
+        let (l, r) = (self.bar_l.floor() as i32, self.bar_r.ceil() as i32);
+        let concealed = self.settings.autohide && !self.revealed && !self.sliding_out;
+        let mut want = if concealed { (l, h - (2.0 * self.scale).round().max(2.0) as i32, r, h) } else { (l, 0, r, h) };
+        if let Some(cur) = self.region {
+            let shrinking = want.0 > cur.0 || want.2 < cur.2;
+            if !concealed && cur.1 == 0 && shrinking && !allow_shrink {
+                // The bar glides narrower over 260 ms: keep the wider area until it's done.
+                want = (want.0.min(cur.0), 0, want.2.max(cur.2), h);
+                unsafe { SetTimer(Some(self.hwnd), TIMER_REGION, 300, None) };
+            }
+        }
+        if Some(want) == self.region {
+            return;
+        }
+        self.region = Some(want);
+        unsafe {
+            let rgn = CreateRectRgn(want.0, want.1, want.2, want.3);
+            SetWindowRgn(self.hwnd, Some(rgn), true);
+        }
+    }
+
+    /// TIMER_CONCEALED: the slide-out has finished.
+    fn on_concealed(&mut self) {
+        self.sliding_out = false;
+        self.apply_region();
     }
 
     /// Re-enumerates windows and regroups them into apps. Updates the scene only if
@@ -799,21 +1142,33 @@ impl Dock {
     fn layout(&mut self) {
         let win_w = (self.win.right - self.win.left) as f32;
         let icon_t = self.s(PAD_TOP);
-        let icon_b = icon_t + self.s(ICON);
-        let icon = self.s(ICON);
+        let icon = self.s(self.icon());
+        let icon_b = icon_t + icon;
+        let bar_h = self.s(self.bar_h());
+        // Status items keep their size and sit on the icons' centre line.
+        let st_h = self.s(STATUS_H);
+        let st_t = (icon_t + icon / 2.0 - st_h / 2.0).round();
+        let st_b = st_t + st_h;
         let gap = self.s(GAP);
         let mut items: Vec<Item> = Vec::new();
 
         // The Start logo sits with the same gap to the bar's left, top and bottom edges,
-        // at its exact pixel size (two squares and a gap).
-        let logo = start_logo_px(self.scale);
-        let m = ((self.s(BAR_H) - logo) / 2.0).round();
+        // at its exact pixel size (two squares and a gap); it grows with the icons.
+        let logo = start_logo_px(self.logo_unit());
+        let m = ((bar_h - logo) / 2.0).round();
         let start_l = m - self.s(SIDE);
         items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
         // ...and the same space on its right before the first app.
         let mut x = start_l + logo + m;
         for i in 0..self.apps.len() {
+            // Room for something being dragged in to pin.
+            if self.pin_drop == Some(i) {
+                x += icon + gap;
+            }
             items.push(Item { kind: Kind::App(i), l: x, t: icon_t, r: x + icon, b: icon_b });
+            x += icon + gap;
+        }
+        if self.pin_drop == Some(self.apps.len()) {
             x += icon + gap;
         }
         x += self.s(2.0);
@@ -829,7 +1184,7 @@ impl Dock {
         let rows = if icons.len() > 6 { 2 } else { 1 };
         let cols = icons.len().div_ceil(rows).max(1);
         let cell = self.s(TRAY_CELL);
-        let tray_top = ((self.s(BAR_H) - cell * rows as f32) / 2.0).round();
+        let tray_top = ((bar_h - cell * rows as f32) / 2.0).round();
         let tray_x0 = x;
         for (i, icon) in icons.iter().enumerate() {
             let (c, r) = (i % cols, i / cols);
@@ -843,7 +1198,7 @@ impl Dock {
         let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         let status_cell = self.s(STATUS_CELL);
         let mut push = |kind: Kind, w: f32, x: &mut f32| {
-            items.push(Item { kind, l: *x, t: icon_t, r: *x + w, b: icon_b });
+            items.push(Item { kind, l: *x, t: st_t, r: *x + w, b: st_b });
             *x += w;
         };
         if hidden_count > 0 {
@@ -884,8 +1239,33 @@ impl Dock {
         }
         self.bar_l = x0 - self.s(SIDE);
         self.bar_r = x0 + total + self.s(SIDE);
+        let chevron = items.iter().find(|it| it.kind == Kind::Overflow).map(|it| RECT {
+            left: self.win.left + it.l as i32,
+            top: self.win.top + it.t as i32,
+            right: self.win.left + it.r as i32,
+            bottom: self.win.top + it.b as i32,
+        });
         self.items = items;
-        tray::set_rects(rects);
+        tray::set_rects(rects, chevron);
+        // A concealed dock's edge strip follows the bar's width.
+        self.apply_region();
+    }
+
+    /// Where a drop at x (dock coordinates) lands among the pins: after every pinned icon
+    /// whose middle is left of x. Read from the current layout, gap included, so the gap
+    /// doesn't flip back and forth under the cursor.
+    fn pin_insert_index(&self, x: f32) -> usize {
+        let pinned = self.apps.iter().take_while(|a| a.pin.is_some()).count();
+        self.items
+            .iter()
+            .filter(|it| matches!(it.kind, Kind::App(j) if j < pinned))
+            .filter(|it| (it.l + it.r) / 2.0 < x)
+            .count()
+    }
+
+    /// The scale the Start logo is drawn at: DPI times how far the icons are from 40 px.
+    fn logo_unit(&self) -> f32 {
+        self.scale * self.icon() / settings::ICON_DEFAULT
     }
 
     /// Whether a tray icon sits in the dock (vs the overflow): Windows' own "show on
@@ -1015,15 +1395,18 @@ impl Dock {
             let w = (it.r - it.l).round();
             let (id, content, key, magnify, indicator) = match &it.kind {
                 // Start never scales or moves on hover; it gets the highlight pill instead.
-                Kind::Start => ("start".to_string(), Content::Start, format!("start:{w}"), false, Indicator::None),
+                Kind::Start => ("start".to_string(), Content::Start { unit: self.logo_unit() }, format!("start:{w}"), false, Indicator::None),
                 Kind::App(i) => {
                     let a = &self.apps[*i];
                     let letter = a.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
                     let hicon = if a.icon_source.is_empty() { a.windows.first().and_then(|w| window_icon(w.hwnd)) } else { None };
+                    // While the dock is being resized, icons keep the image they had and
+                    // just stretch; they're redrawn sharp at the new size on release.
+                    let key_w = self.resize.map(|(_, icon0)| self.s(icon0)).unwrap_or(w);
                     (
                         format!("app:{}", a.id),
                         Content::App { sources: a.icon_source.clone(), hicon, letter },
-                        format!("app:{}:{w}", a.id),
+                        format!("app:{}:{key_w}", a.id),
                         true,
                         self.indicator(a),
                     )
@@ -1073,7 +1456,9 @@ impl Dock {
             };
             specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator });
         }
-        self.scene.sync((self.bar_l, 0.0, self.bar_r, self.s(BAR_H)), &specs);
+        self.scene.instant = self.resize.is_some();
+        let bar_h = self.s(self.bar_h());
+        self.scene.sync((self.bar_l, 0.0, self.bar_r, bar_h), &specs);
         // Drag feedback on tray icons: the drop preview and the icon being dragged away.
         let dragged = self.drag.as_ref().filter(|d| d.active).and_then(|d| d.tray);
         for it in &self.items {
@@ -1146,35 +1531,34 @@ impl Dock {
         self.scene.set_scales(&scales);
         // Start never moves: it only brightens.
         self.scene.set_bright("start", hovered == Some(Kind::Start));
-        // Window previews: after a short dwell on an app with windows; instantly when
-        // moving between apps while one is open; hidden shortly after leaving (with a
-        // grace period, so the cursor can travel up into the preview).
+        // Window previews: instantly on an app with windows, and instantly switching from
+        // app to app. Gone at once on another dock item; off the dock after a short grace
+        // period, so the cursor can travel up into the preview.
         let app_with_windows = match hovered {
-            Some(Kind::App(i)) if !self.apps[i].windows.is_empty() && self.drag.is_none() => Some(i),
+            Some(Kind::App(i)) if !self.apps[i].windows.is_empty() && self.drag.is_none() && self.resize.is_none() && !menu::is_open() => Some(i),
             _ => None,
         };
-        // Only act on changes: redraws (the clock, a title) call this with the same hover.
+        // Only act on changes: redraws (the clock, a title) call this with the same hover,
+        // and a preview closed by a click stays closed until the cursor moves on.
         let changed = app_with_windows != self.preview_hover;
         self.preview_hover = app_with_windows;
         unsafe {
             match app_with_windows {
                 Some(i) => {
                     let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE);
-                    if crate::preview::is_visible() {
+                    if changed || crate::preview::is_visible() {
                         if let Some(item) = idx {
                             self.show_preview(i, item);
                         }
-                    } else if changed {
-                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, 300, None);
                     }
                 }
                 None if changed => {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
                     if crate::preview::is_visible() {
-                        // On another dock item: go quickly. Off the dock: a little longer,
-                        // so the cursor can travel up into the preview.
-                        let ms = if idx.is_some() { 120 } else { 220 };
-                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, ms, None);
+                        if idx.is_some() {
+                            crate::preview::hide();
+                        } else {
+                            SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, 220, None);
+                        }
                     }
                 }
                 None => {}
@@ -1287,7 +1671,8 @@ impl Dock {
         let h = self.hit(x, y);
         // The icon light follows the cursor while it's on an app icon.
         let on_app = matches!(h.map(|i| &self.items[i].kind), Some(Kind::App(_)));
-        self.scene.set_light(on_app.then(|| (x as f32, self.s(PAD_TOP + ICON / 2.0))));
+        let light_y = self.s(PAD_TOP + self.icon() / 2.0);
+        self.scene.set_light(on_app.then(|| (x as f32, light_y)));
         if h == self.hover {
             return Action::None;
         }
@@ -1313,9 +1698,68 @@ impl Dock {
         }
     }
 
+    /// Whether (x, y) in dock coordinates is on the resize grip along the bar's top edge.
+    fn on_resize_grip(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        !self.settings.locked && self.revealed && y >= 0.0 && y < self.s(RESIZE_GRIP) && x >= self.bar_l && x <= self.bar_r
+    }
+
+    fn cursor_on_resize_grip(&self) -> bool {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        self.on_resize_grip(pt.x - self.win.left, pt.y - self.win.top)
+    }
+
+    /// Dragging the top edge: the icons (and with them the bar and the Start logo) follow
+    /// the cursor, one logical pixel of size per pixel moved.
+    fn on_resize_move(&mut self) {
+        let Some((y0, icon0)) = self.resize else { return };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let size = (icon0 + (y0 - pt.y) as f32 / self.scale).round().clamp(settings::ICON_MIN, settings::ICON_MAX);
+        if size != self.settings.icon {
+            self.settings.icon = size;
+            self.place_window();
+            self.layout();
+            self.redraw();
+        }
+    }
+
+    /// Ends a resize: saves the size, reserves the new height, redraws the icons sharp.
+    fn end_resize(&mut self) -> bool {
+        if self.resize.take().is_none() {
+            return false;
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        log!("dock: resized to {} px icons", self.settings.icon);
+        self.settings.save();
+        self.set_appbar_pos();
+        self.layout();
+        self.redraw();
+        true
+    }
+
     fn on_press(&mut self, x: i32, y: i32, left: bool) {
         self.release();
         crate::preview::hide();
+        if left && self.on_resize_grip(x, y) {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            self.resize = Some((pt.y, self.settings.icon));
+            self.hover = None;
+            self.update_hover(None);
+            self.scene.set_light(None);
+            unsafe { SetCapture(self.hwnd) };
+            return;
+        }
         let hit = self.hit(x, y);
         if let Some(id) = hit.and_then(|i| self.item_id(i)) {
             self.scene.press(&id, true);
@@ -1509,7 +1953,7 @@ impl Dock {
         }
         match (kind, button) {
             (Kind::Start, WM_LBUTTONUP) => Action::Run(status::open_start_menu),
-            (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.dock_menu(), anchor),
+            (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.start_menu(), anchor),
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
             (Kind::App(i), WM_MBUTTONUP) => self.apps[i].launch_target().map(Action::Launch).unwrap_or(Action::None),
             (Kind::App(i), WM_RBUTTONUP) => Action::Menu(self.app_menu(i), anchor),
@@ -1631,15 +2075,47 @@ impl Dock {
         v
     }
 
+    /// Right-click on the dock itself (an empty spot).
     fn dock_menu(&self) -> Vec<Entry> {
+        let mut v = vec![entry("Task Manager", Cmd::Launch("taskmgr.exe".into())), sep()];
+        v.extend(self.dock_options());
+        v
+    }
+
+    fn dock_options(&self) -> Vec<Entry> {
         vec![
-            entry("Start menu", Cmd::Run(status::open_start_menu)),
-            entry("Quick Settings  (Win+A)", Cmd::Run(status::open_quick_settings)),
-            entry("Notifications and calendar  (Win+N)", Cmd::Run(status::open_notification_center)),
-            entry("Task Manager", Cmd::Launch("taskmgr.exe".into())),
+            Entry { text: "Auto-hide the dock".into(), cmd: Some(Cmd::ToggleAutohide), checked: self.settings.autohide },
+            Entry { text: "Lock the dock size".into(), cmd: Some(Cmd::ToggleLock), checked: self.settings.locked },
             sep(),
             entry(if self.taskbar.is_some() { "Quit dock and restore the taskbar" } else { "Quit dock" }, Cmd::Quit),
         ]
+    }
+
+    /// Right-click on Start: the taskbar's Win+X menu (the parts worth keeping), then the
+    /// dock's own options.
+    fn start_menu(&self) -> Vec<Entry> {
+        let launch = |t: &str, target: &str| entry(t, Cmd::Launch(target.into()));
+        let mut v = vec![
+            launch("Installed apps", "ms-settings:appsfeatures"),
+            launch("System", "ms-settings:about"),
+            launch("Device Manager", "devmgmt.msc"),
+            launch("Disk Management", "diskmgmt.msc"),
+            sep(),
+            launch("Terminal", "wt.exe"),
+            entry("Terminal (Admin)", Cmd::Elevate("wt.exe".into())),
+            launch("Task Manager", "taskmgr.exe"),
+            launch("Settings", "ms-settings:"),
+            launch("File Explorer", "explorer.exe"),
+            entry("Run", Cmd::Run(status::open_run)),
+            sep(),
+            entry("Sleep", Cmd::Run(status::sleep)),
+            entry("Restart", Cmd::Run(status::restart)),
+            entry("Shut down", Cmd::Run(status::shut_down)),
+            entry("Sign out", Cmd::Run(status::sign_out)),
+            sep(),
+        ];
+        v.extend(self.dock_options());
+        v
     }
 
     fn on_explorer_restart_check(&mut self) {
@@ -1676,6 +2152,14 @@ impl Dock {
             _ => mark_dirty(),
         }
     }
+}
+
+fn work_area_bottom() -> i32 {
+    let mut work = RECT::default();
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut work as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    work.bottom
 }
 
 fn ctrl_down() -> bool {
@@ -1732,6 +2216,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                         d.on_explorer_restart_check();
+                        if d.settings.autohide {
+                            // No appbar, no ABN_FULLSCREENAPP: look for fullscreen apps here.
+                            let full = d.fullscreen_in_front();
+                            if full {
+                                d.conceal();
+                            }
+                            d.set_fullscreen(full);
+                        }
                         // Pick up "show on taskbar" changes (and entries explorer creates
                         // for new icons) every few seconds.
                         d.slow_ticks += 1;
@@ -1769,19 +2261,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
-                TIMER_PREVIEW_SHOW => {
+                TIMER_AUTOHIDE => {
+                    with_dock(|d| d.on_autohide_tick());
+                }
+                TIMER_REGION => {
                     unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SHOW);
+                        let _ = KillTimer(Some(hwnd), TIMER_REGION);
                     }
-                    with_dock(|d| {
-                        if let Some(idx) = d.hover {
-                            if let Some(Kind::App(i)) = d.items.get(idx).map(|it| it.kind.clone()) {
-                                if !d.apps[i].windows.is_empty() && d.drag.is_none() && !menu::is_open() {
-                                    d.show_preview(i, idx);
-                                }
-                            }
-                        }
-                    });
+                    if with_dock(|d| d.set_region(true)).is_none() {
+                        unsafe { SetTimer(Some(hwnd), TIMER_REGION, 100, None) };
+                    }
+                }
+                TIMER_WORKAREA_LOG => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_WORKAREA_LOG);
+                    }
+                    log!("dock: work area bottom {} (a moment later)", work_area_bottom());
+                }
+                TIMER_CONCEALED => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_CONCEALED);
+                    }
+                    with_dock(|d| d.on_concealed());
                 }
                 TIMER_PREVIEW_HIDE => {
                     unsafe {
@@ -1851,29 +2352,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 ABN_FULLSCREENAPP => {
                     let full = lp.0 != 0;
-                    with_dock(|d| {
-                        if d.fullscreen != full {
-                            d.fullscreen = full;
-                            log!("dock: fullscreen app {}", if full { "opened, hiding" } else { "closed, showing" });
-                            unsafe {
-                                let _ = ShowWindow(hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
-                                if full {
-                                    let _ = ShowWindow(d.overlay, SW_HIDE);
-                                    d.overlay_visible = false;
-                                }
-                            }
-                            if !full {
-                                d.place_window();
-                                d.redraw();
-                            }
-                        }
-                    });
+                    with_dock(|d| d.set_fullscreen(full));
                 }
                 _ => {}
             }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => with_dock(|d| {
+            if d.resize.is_some() {
+                d.on_resize_move();
+                return Action::None;
+            }
+            if d.settings.autohide && !d.revealed {
+                // The cursor reached the screen-edge strip: bring the dock up (not over a
+                // fullscreen game or video).
+                if d.fullscreen_in_front() {
+                    d.set_fullscreen(true);
+                    return Action::None;
+                }
+                d.reveal();
+            }
             if d.drag.is_some() && wp.0 & 0x0001 != 0 {
                 // MK_LBUTTON held: a press on an app or tray icon that may be (or is) a drag.
                 d.on_drag_move(get_x_lparam(lp.0), get_y_lparam(lp.0));
@@ -1895,7 +2393,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             match with_dock(|d| {
-                if d.end_drag() {
+                if d.end_resize() || d.end_drag() {
                     return Action::None;
                 }
                 d.release();
@@ -1926,6 +2424,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CAPTURECHANGED => {
             with_dock(|d| {
+                d.end_resize();
                 if let Some(id) = d.pressed.take() {
                     d.scene.press(&id, false);
                 }
@@ -1945,6 +2444,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            // The resize cursor along the bar's top edge (unless the size is locked).
+            let sizing = with_dock(|d| d.resize.is_some() || d.cursor_on_resize_grip()).unwrap_or(false);
+            if sizing && loword(lp.0 as usize) as u32 == HTCLIENT {
+                unsafe {
+                    SetCursor(LoadCursorW(None, IDC_SIZENS).ok());
+                }
+                return LRESULT(1);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
         WM_DPICHANGED => {
             let dpi = loword(wp.0) as f32;
             with_dock(|d| {
@@ -1990,6 +2500,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (shellhook, created, poke) = with_dock(|d| (d.shellhook_msg, d.taskbar_created_msg, d.poke_msg)).unwrap_or((0, 0, 0));
             if m != 0 && m == poke && !menu::is_open() {
                 // --poke: open a pop-up without taking focus, for screenshots.
+                if wp.0 == 5 {
+                    // Toggle auto-hide, as the menu item does.
+                    with_dock(|d| d.set_autohide(!d.settings.autohide));
+                    return LRESULT(0);
+                }
                 if wp.0 == 4 {
                     // Preview of the first app with several windows (or any windows).
                     with_dock(|d| {
@@ -2011,7 +2526,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     match wp.0 {
                         1 => find(&Kind::Overflow).map(Action::Overflow),
                         2 => find(&Kind::Volume).map(Action::Mixer),
-                        3 => find(&Kind::Start).map(|a| Action::Menu(d.dock_menu(), a)),
+                        3 => find(&Kind::Start).map(|a| Action::Menu(d.start_menu(), a)),
                         _ => None,
                     }
                 })
