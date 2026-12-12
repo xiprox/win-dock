@@ -318,6 +318,9 @@ struct Dock {
     appbar: bool,
     /// Start is open: the bar is a search field (start.rs has the box above it).
     searching: bool,
+    /// The bar's extent before it narrowed into the search bar: that whole width still takes
+    /// clicks while Start is open, and a click there (where Start was, say) closes Start.
+    search_span: Option<(f32, f32)>,
 }
 
 fn register_class(name: PCWSTR, proc: WNDPROC, hinst: HINSTANCE) {
@@ -425,6 +428,7 @@ pub fn run(opts: Options) {
             pin_drop: None,
             appbar: false,
             searching: false,
+            search_span: None,
         };
         let _ = ChangeWindowMessageFilterEx(hwnd, dock.taskbar_created_msg, MSGFLT_ALLOW, None);
         DOCK.with(|d| *d.borrow_mut() = Some(dock));
@@ -953,6 +957,7 @@ fn perform(hwnd: HWND, action: Action) {
             let Some((mut g, scale, mon, bar, docked)) = with_dock(|d| {
                 d.hover = None;
                 d.update_hover(None);
+                d.search_span = Some((d.bar_l, d.bar_r));
                 d.searching = true;
                 d.reveal();
                 d.layout();
@@ -972,6 +977,7 @@ fn perform(hwnd: HWND, action: Action) {
             let picks = crate::start::show(&mut g, bar, scale, mon, hwnd, docked, by_key);
             with_dock(|d| {
                 d.searching = false;
+                d.search_span = None;
                 d.scene.swift = true;
                 if !picks.is_empty() {
                     for p in &picks {
@@ -1365,7 +1371,11 @@ impl Dock {
         if h <= 0 || self.bar_r <= self.bar_l {
             return;
         }
-        let (l, r) = (self.bar_l.floor() as i32, self.bar_r.ceil() as i32);
+        let (mut l, mut r) = (self.bar_l.floor() as i32, self.bar_r.ceil() as i32);
+        if let Some((sl, sr)) = self.search_span.filter(|_| self.searching) {
+            l = l.min(sl.floor() as i32);
+            r = r.max(sr.ceil() as i32);
+        }
         let concealed = self.settings.autohide && !self.revealed && !self.sliding_out;
         let mut want = if concealed { (l, h - (2.0 * self.scale).round().max(2.0) as i32, r, h) } else { (l, 0, r, h) };
         if let Some(cur) = self.region {
@@ -2417,6 +2427,12 @@ impl Dock {
 
     fn on_click(&mut self, x: i32, y: i32, button: u32, wheel: i32) -> Action {
         let Some(idx) = self.hit(x, y) else {
+            // Start is open and the click is beside the search bar (where Start was before
+            // the bar narrowed, say): back to the dock, at once.
+            let beside = (x as f32) < self.bar_l || (x as f32) > self.bar_r;
+            if self.searching && beside && matches!(button, WM_LBUTTONUP | WM_RBUTTONUP) {
+                return Action::Start(false);
+            }
             if button == WM_RBUTTONUP {
                 let mut pt = POINT::default();
                 unsafe {
@@ -2870,6 +2886,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         crate::start::WM_APP_APPS => {
             crate::start::apps_changed();
+            if let Some(scale) = with_dock(|d| d.scale) {
+                crate::start::prefetch_icons(scale);
+            }
             return LRESULT(0);
         }
         crate::start::WM_APP_START_KEY => {

@@ -277,22 +277,19 @@ impl Gfx {
     /// App icon through the shell (`shell:AppsFolder\<AUMID>` or an exe/lnk path): the
     /// same image Start shows, packaged apps included. Drawn at `px`×`px`.
     pub fn shell_icon(&self, parse_name: &str, px: f32) -> Option<Surface> {
-        unsafe {
-            let p = wide(parse_name);
-            let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
-            let ask = px.ceil() as i32;
-            let hbmp = factory.GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
-            let wb = self.wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUseAlpha).ok();
-            let _ = DeleteObject(hbmp.into());
-            let (pixels, w, h) = self.wic_pixels(&wb?.cast().ok()?)?;
-            self.pixels_surface(&pixels, w, h, px)
-        }
+        let (pixels, w, h) = shell_icon_pixels(&self.wic, parse_name, px)?;
+        self.pixels_surface(&pixels, w, h, px)
+    }
+
+    /// A surface from pixels `shell_icon_pixels` read (on another thread, say).
+    pub fn icon_from_pixels(&self, pixels: &[u8], w: u32, h: u32, px: f32) -> Option<Surface> {
+        self.pixels_surface(pixels, w, h, px)
     }
 
     pub fn hicon(&self, icon: HICON, px: f32) -> Option<Surface> {
         unsafe {
             let wb = self.wic.CreateBitmapFromHICON(icon).ok()?;
-            let (pixels, w, h) = self.wic_pixels(&wb.cast().ok()?)?;
+            let (pixels, w, h) = wic_pixels(&self.wic, &wb.cast().ok()?)?;
             self.pixels_surface(&pixels, w, h, px)
         }
     }
@@ -316,11 +313,33 @@ impl Gfx {
         })
     }
 
-    /// BGRA pixels, premultiplied. Shell bitmaps come either straight or premultiplied and
-    /// old icons can have an all-zero alpha channel; both are detected from the data.
-    fn wic_pixels(&self, src: &IWICBitmapSource) -> Option<(Vec<u8>, u32, u32)> {
+}
+
+/// A WIC factory for a thread of its own (`shell_icon_pixels` off the UI thread).
+pub fn wic_factory() -> Option<IWICImagingFactory> {
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() }
+}
+
+/// An app's icon through the shell, as premultiplied BGRA pixels (at least `px` square).
+/// The slow part of `Gfx::shell_icon`, which any thread with COM can do.
+pub fn shell_icon_pixels(wic: &IWICImagingFactory, parse_name: &str, px: f32) -> Option<(Vec<u8>, u32, u32)> {
+    unsafe {
+        let p = wide(parse_name);
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(p.as_ptr()), None).ok()?;
+        let ask = px.ceil() as i32;
+        let hbmp = factory.GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let wb = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUseAlpha).ok();
+        let _ = DeleteObject(hbmp.into());
+        wic_pixels(wic, &wb?.cast().ok()?)
+    }
+}
+
+/// BGRA pixels, premultiplied. Shell bitmaps come either straight or premultiplied and old
+/// icons can have an all-zero alpha channel; both are detected from the data.
+fn wic_pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Option<(Vec<u8>, u32, u32)> {
+    {
         unsafe {
-            let conv = self.wic.CreateFormatConverter().ok()?;
+            let conv = wic.CreateFormatConverter().ok()?;
             conv.Initialize(src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
             let (mut w, mut h) = (0u32, 0u32);
             conv.GetSize(&mut w, &mut h).ok()?;

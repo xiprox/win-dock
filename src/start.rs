@@ -53,6 +53,9 @@ const COLS: usize = 6;
 const PIN_ROWS_MAX: usize = 4;
 const CELL_H: f32 = 88.0;
 const ROW_H: f32 = 40.0;
+/// Icon sizes: in list rows, and in the pins' grid.
+const ROW_ICON: f32 = 26.0;
+const PIN_ICON: f32 = 36.0;
 /// List rows shown at most (results, All apps); more scroll.
 const ROWS_MAX: usize = 10;
 const RESULTS_MAX: usize = 60;
@@ -119,8 +122,9 @@ struct State {
     results: Vec<usize>,
     /// The keyboard's pick (Enter opens it); the first match while searching.
     sel: Option<Spot>,
-    /// What the mouse is on, and where it is (card coordinates). The highlight shows this,
-    /// else `sel`; typing hides it until the mouse moves again.
+    /// What the mouse is on, and where it is (window coordinates: the card moves as it
+    /// resizes, the window doesn't). The highlight shows this, else `sel`; typing hides it
+    /// until the mouse moves again.
     hover: Option<Spot>,
     mouse: Option<(f32, f32)>,
     mouse_quiet: bool,
@@ -153,6 +157,46 @@ thread_local! {
     /// costs.
     static ICONS: RefCell<HashMap<(String, u32), Option<Surface>>> = RefCell::new(HashMap::new());
     static TEXTS: RefCell<HashMap<(String, u32, u32, u32), Option<Surface>>> = RefCell::new(HashMap::new());
+}
+
+/// Icons read on the icon thread: pixels per (app id, size).
+type Pixels = Option<(Vec<u8>, u32, u32)>;
+static PIXELS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, u32), Pixels>>> = std::sync::LazyLock::new(Default::default);
+static PREFETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads every app's icon (and the pins', at their size) on a thread of its own, after the
+/// app list is read: the shell takes a few milliseconds per icon, which made scrolling All
+/// apps stutter when each new row read its icon on the spot.
+pub fn prefetch_icons(scale: f32) {
+    use std::sync::atomic::Ordering;
+    if PREFETCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let (row, pin) = ((ROW_ICON * scale).round(), (PIN_ICON * scale).round());
+    let mut jobs: Vec<(String, f32)> = load_pins().into_iter().map(|id| (id, pin)).collect();
+    jobs.extend(crate::apps::list().into_iter().map(|a| (a.id, row)));
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        if let Some(wic) = crate::gfx::wic_factory() {
+            let started = std::time::Instant::now();
+            let mut read = 0;
+            for (id, px) in jobs {
+                let key = (id, px as u32);
+                if PIXELS.lock().map(|m| m.contains_key(&key)).unwrap_or(true) {
+                    continue;
+                }
+                let got = crate::gfx::shell_icon_pixels(&wic, &format!("shell:AppsFolder\\{}", key.0), px);
+                if let Ok(mut m) = PIXELS.lock() {
+                    m.insert(key, got);
+                }
+                read += 1;
+            }
+            crate::log!("start: read {read} icons ahead in {} ms", started.elapsed().as_millis());
+        }
+        PREFETCHING.store(false, Ordering::SeqCst);
+    });
 }
 
 fn pins_file() -> PathBuf {
@@ -588,7 +632,13 @@ impl State {
         if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
             return v;
         }
-        let surf = self.g.shell_icon(&format!("shell:AppsFolder\\{id}"), px);
+        // Read ahead on the icon thread, most likely (prefetch_icons); else now.
+        let read = PIXELS.lock().ok().and_then(|m| m.get(&key).cloned());
+        let surf = match read {
+            Some(Some((pixels, w, h))) => self.g.icon_from_pixels(&pixels, w, h, px),
+            Some(None) => None,
+            None => self.g.shell_icon(&format!("shell:AppsFolder\\{id}"), px),
+        };
         ICONS.with(|c| {
             c.borrow_mut().insert(key, surf.clone());
         });
@@ -694,7 +744,14 @@ fn draw(s: &mut State) {
         crate::log!("start: draw failed: {e}");
     }
     fit_height(s);
-    s.hover = if s.mouse_quiet { None } else { s.mouse.and_then(|(x, y)| spot_at(s, x, y)) };
+    s.hover = if s.mouse_quiet {
+        None
+    } else {
+        s.mouse.filter(|&(wx, wy)| s.on_card(wx, wy)).and_then(|(wx, wy)| {
+            let (x, y) = s.to_card(wx, wy);
+            spot_at(s, x, y)
+        })
+    };
     place_highlight(s);
 }
 
@@ -776,7 +833,7 @@ fn pins(s: &mut State, layer: &ContainerVisual) -> Result<()> {
     let cw = ((w - pad * 2.0) / COLS as f32).floor();
     let n = s.pins_shown();
     let top = pad + s.px(HEADER_H);
-    let ip = s.px(36.0);
+    let ip = s.px(PIN_ICON);
     for i in 0..n {
         let id = s.pins[i].clone();
         let name = s.name_of(&id);
@@ -842,7 +899,7 @@ fn empty_state(s: &mut State, layer: &ContainerVisual) -> Result<()> {
 /// doesn't all fit.
 fn rows(s: &mut State, layer: &ContainerVisual, top: f32) -> Result<()> {
     let (pad, w) = (s.px(PAD), s.w);
-    let (row_h, icon) = (s.px(ROW_H), s.px(26.0));
+    let (row_h, icon) = (s.px(ROW_H), s.px(ROW_ICON));
     let n = s.list_len();
     let end = (s.scroll + ROWS_MAX).min(n);
     for i in s.scroll..end {
@@ -1240,8 +1297,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 // Windows also sends this when the content changes under a still cursor:
                 // only a real move brings the mouse's highlight back after typing.
-                let moved = s.mouse.is_none_or(|(mx, my)| (mx - x).abs() >= 1.0 || (my - y).abs() >= 1.0);
-                s.mouse = inside.then_some((x, y));
+                let moved = s.mouse.is_none_or(|(mx, my)| (mx - wx).abs() >= 1.0 || (my - wy).abs() >= 1.0);
+                s.mouse = Some((wx, wy));
                 if moved {
                     s.mouse_quiet = false;
                 }
