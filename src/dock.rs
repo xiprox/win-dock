@@ -2571,6 +2571,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (shellhook, created, poke) = with_dock(|d| (d.shellhook_msg, d.taskbar_created_msg, d.poke_msg)).unwrap_or((0, 0, 0));
             if m != 0 && m == poke && !menu::is_open() {
                 // --poke: open a pop-up without taking focus, for screenshots.
+                if wp.0 != 5 {
+                    // An auto-hidden dock comes up first, and stays up while the pop-up is open.
+                    with_dock(|d| d.reveal());
+                }
                 if wp.0 == 5 {
                     // Toggle auto-hide, as the menu item does.
                     with_dock(|d| d.set_autohide(!d.settings.autohide));
