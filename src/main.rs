@@ -92,6 +92,22 @@ fn main() {
         }
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--showcase") {
+        // Showcase mode for screenshots: the running dock leaves out the apps, tray icons and
+        // mixer rows matching these words (comma-separated); no words turns it off.
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
+        let words: Vec<u16> = args.get(i + 1).map(String::as_str).unwrap_or("").encode_utf16().collect();
+        let cds = COPYDATASTRUCT { dwData: dock::COPYDATA_SHOWCASE, cbData: (words.len() * 2) as u32, lpData: words.as_ptr() as *mut _ };
+        match unsafe { FindWindowW(w!("RustDock"), None) } {
+            Ok(h) if !h.is_invalid() => unsafe {
+                SendMessageW(h, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const _ as isize)));
+            },
+            _ => println!("no running dock found"),
+        }
+        return;
+    }
     if has("--quit") {
         // Ask a running dock to shut down cleanly (it restores the taskbar on the way out).
         use windows::Win32::Foundation::{LPARAM, WPARAM};

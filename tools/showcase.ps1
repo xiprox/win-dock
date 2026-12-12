@@ -11,6 +11,9 @@
 
 param(
     [string]$Out = (Join-Path (Split-Path $PSScriptRoot -Parent) '.github\readme\dock.png'),
+    # Apps, tray icons and mixer rows to leave out of the image, by a word of their name or
+    # program path (the dock's showcase mode, `rust-dock --showcase`).
+    [string[]]$Hide = @('tixati'),
     # The captured area at 100% scale, centred on the dock at the bottom of the screen.
     [int]$Width = 1640,
     [int]$Height = 760
@@ -106,16 +109,19 @@ function Get-Capture([string]$what) {
 }
 
 try {
+    if ($Hide.Count -gt 0) { & $exe --showcase ($Hide -join ',') | Out-Null }
     $stage.Show()
     Wait-Pumping 300
     # The stage went in above every topmost window; put the dock back above it.
     [Showcase]::SetWindowPos($dock, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null
-    Wait-Pumping 300
+    # Long enough for the dock to close the gaps the left-out apps leave.
+    Wait-Pumping 600
     $menu = Get-Capture 'menu'
     $mixer = Get-Capture 'mixer'
 } finally {
     $stage.Close()
     if ($image) { $image.Dispose() }
+    if ($Hide.Count -gt 0) { & $exe --showcase | Out-Null }
 }
 
 # Left half from the menu's capture, right half from the mixer's: the stage and the dock are the

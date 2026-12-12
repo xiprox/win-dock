@@ -155,6 +155,9 @@ fn sessions(dev: &IMMDevice) -> Vec<SessionInfo> {
             seen.push(pid);
             let Ok(volume) = ctl.cast::<ISimpleAudioVolume>() else { continue };
             let exe = if system { None } else { crate::util::process_path(pid) };
+            if exe.as_deref().is_some_and(|e| crate::util::showcase_hides(&[e])) {
+                continue;
+            }
             let sort = exe.as_deref().map(crate::util::file_name).unwrap_or("").to_lowercase();
             out.push((system, sort, SessionInfo { system, exe, volume }));
         }

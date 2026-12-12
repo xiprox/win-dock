@@ -62,6 +62,7 @@ These flags are for a terminal:
 | `--list` | Prints every top-level window and why it is or isn't in the dock |
 | `--pins` | Prints the pins, after syncing them with the taskbar's |
 | `--poke <pop-up>` | Opens `menu`, `mixer`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
+| `--showcase <words>` | Leaves apps, tray icons, and mixer rows whose name or program path contains one of the comma-separated words out of the running dock, for screenshots; without words it brings them back |
 
 ## Known limits
 
@@ -80,7 +81,7 @@ cargo build --release
 
 Running it replaces your taskbar, so quit it with `rust-dock --quit` before rebuilding.
 A debug build keeps its files in `state\` in the repository instead of `%LOCALAPPDATA%`.
-`tools\showcase.ps1` retakes the image at the top of this page from the running dock.
+`tools\showcase.ps1` retakes the image at the top of this page from the running dock, and its `-Hide` parameter lists the apps to leave out.
 
 ## License
 

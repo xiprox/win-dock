@@ -1218,6 +1218,9 @@ impl Dock {
             if self.pin_drop == Some(i) {
                 x += icon + gap;
             }
+            if self.showcase_hides_app(i) {
+                continue;
+            }
             items.push(Item { kind: Kind::App(i), l: x, t: icon_t, r: x + icon, b: icon_b });
             x += icon + gap;
         }
@@ -1229,7 +1232,7 @@ impl Dock {
         items.push(Item { kind: Kind::Sep, l: x, t: icon_t + self.s(6.0), r: x + sep_w, b: icon_b - self.s(6.0) });
         x += sep_w + self.s(12.0);
 
-        let all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden).collect();
+        let all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden && !showcase_hides_icon(i)).collect();
         // An icon dragged in from the overflow takes its future slot already.
         let in_dock = |i: &tray::TrayIcon| self.is_promoted(i) || self.tray_drop == Some(i.key);
         let hidden_count = all.iter().filter(|i| !in_dock(i)).count();
@@ -1417,7 +1420,20 @@ impl Dock {
     }
 
     fn hidden_icons(&self) -> Vec<tray::TrayIcon> {
-        tray::icons().into_iter().filter(|i| !i.hidden && !self.is_promoted(i)).collect()
+        tray::icons().into_iter().filter(|i| !i.hidden && !self.is_promoted(i) && !showcase_hides_icon(i)).collect()
+    }
+
+    /// Showcase mode (`--showcase`) leaves this app out: matched on its name, its id, and
+    /// what its pin launches or its windows run.
+    fn showcase_hides_app(&self, i: usize) -> bool {
+        let a = &self.apps[i];
+        let mut texts: Vec<&str> = vec![&a.id, &a.name];
+        if let Some(p) = &a.pin {
+            texts.push(&p.launch);
+            texts.extend(p.target.as_deref());
+        }
+        texts.extend(a.windows.iter().filter_map(|w| w.exe.as_deref()));
+        crate::util::showcase_hides(&texts)
     }
 
     fn indicator(&self, a: &App) -> Indicator {
@@ -2212,6 +2228,14 @@ impl Dock {
     }
 }
 
+/// Showcase mode leaves this tray icon out: matched on its program and its tooltip.
+fn showcase_hides_icon(i: &tray::TrayIcon) -> bool {
+    crate::util::showcase_hides(&[i.exe.as_deref().unwrap_or(""), &i.tip])
+}
+
+/// WM_COPYDATA tag of `rust-dock --showcase <words>`: the words, as UTF-16.
+pub const COPYDATA_SHOWCASE: usize = 0x5D0C_A5E0;
+
 fn work_area_bottom() -> i32 {
     let mut work = RECT::default();
     unsafe {
@@ -2515,6 +2539,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_COPYDATA => {
+            let cds = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
+            if cds.dwData != COPYDATA_SHOWCASE {
+                return LRESULT(0);
+            }
+            let words = if cds.lpData.is_null() || cds.cbData < 2 {
+                String::new()
+            } else {
+                let n = cds.cbData as usize / 2;
+                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, n) })
+            };
+            crate::util::set_showcase(&words);
+            log!("dock: showcase mode {}", if words.trim().is_empty() { "off".to_string() } else { format!("leaves out: {words}") });
+            unsafe { SetTimer(Some(hwnd), TIMER_RELAYOUT, 10, None) };
+            return LRESULT(1);
+        }
         WM_SETCURSOR => {
             // The resize cursor along the bar's top edge (unless the size is locked).
             let sizing = with_dock(|d| d.resize.is_some() || d.cursor_on_resize_grip()).unwrap_or(false);

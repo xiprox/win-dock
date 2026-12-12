@@ -24,6 +24,24 @@ pub fn state_dir() -> PathBuf {
     dir
 }
 
+/// Showcase mode (`rust-dock --showcase tixati,foo`): apps, tray icons and mixer rows whose
+/// name or program path contains one of these words are left out, for screenshots.
+static SHOWCASE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_showcase(words: &str) {
+    let list: Vec<String> = words.split([',', ';']).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+    *SHOWCASE.lock().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+/// Whether showcase mode leaves out something described by `texts` (names, paths).
+pub fn showcase_hides(texts: &[&str]) -> bool {
+    let list = SHOWCASE.lock().unwrap_or_else(|e| e.into_inner());
+    !list.is_empty() && texts.iter().any(|t| {
+        let t = t.to_lowercase();
+        list.iter().any(|w| t.contains(w.as_str()))
+    })
+}
+
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn log_line(s: &str) {
