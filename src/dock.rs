@@ -1876,6 +1876,8 @@ impl Dock {
             let badge = match &it.kind {
                 Kind::App(i) => self.apps[*i].windows.iter().find_map(|w| crate::taskband::overlay(w.hwnd)).map(|h| Badge::Icon(h.0 as isize)),
                 Kind::Clock if snap.unread > 0 => Some(Badge::Count(snap.unread)),
+                // An update is downloaded: right-click Start (or the dock) to restart into it.
+                Kind::Start if crate::install::ready_version().is_some() => Some(Badge::Dot),
                 _ => None,
             };
             // Progress (ITaskbarList3): the first of the app's windows showing any.
@@ -1935,7 +1937,10 @@ impl Dock {
         let snap = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         let Some(it) = self.items.get(idx) else { return String::new() };
         match &it.kind {
-            Kind::Start => "Start".to_string(),
+            Kind::Start => match crate::install::ready_version() {
+                Some(v) => format!("Start  \u{00B7}  update {v} ready, right-click to restart"),
+                None => "Start".to_string(),
+            },
             Kind::App(i) => {
                 let a = &self.apps[*i];
                 match a.windows.len() {
@@ -2922,7 +2927,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         crate::install::WM_APP_UPDATE_READY => {
-            log!("dock: an update is ready; the menus offer it");
+            log!("dock: an update is ready; Start shows a dot and the menus offer it");
+            with_dock(|d| d.redraw());
             return LRESULT(0);
         }
         crate::start::WM_APP_START_QUERY => {

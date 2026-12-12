@@ -79,6 +79,8 @@ pub struct ItemSpec {
 pub enum Badge {
     Icon(isize),
     Count(u32),
+    /// A small accent dot, top right (Start: an update is ready).
+    Dot,
 }
 
 struct ItemVis {
@@ -675,6 +677,22 @@ impl Scene {
             Some(Badge::Icon(h)) => {
                 let bs = (w * 0.45).round().max(12.0);
                 self.g.hicon(HICON(h as _), bs).map(|s| (s, ((w - bs * 0.72).round(), (-bs * 0.28).round())))
+            }
+            Some(Badge::Dot) => {
+                let d = (8.0 * self.scale).round();
+                let accent = crate::mixer::accent();
+                let ring = (1.5 * self.scale).round().max(1.0);
+                // A dark ring keeps it apart from the logo's blue.
+                self.g
+                    .surface(d + ring * 2.0, d + ring * 2.0, |dc| {
+                        let full = d + ring * 2.0;
+                        Gfx::fill_round(dc, rect(0.0, 0.0, full, full), full / 2.0, Rgba(0.09, 0.09, 0.11, 0.9));
+                        Gfx::fill_round(dc, rect(ring, ring, ring + d, ring + d), d / 2.0, accent);
+                    })
+                    .map(|s| {
+                        let pos = ((w - s.w * 0.6).round(), (-s.h * 0.4).round());
+                        (s, pos)
+                    })
             }
             Some(Badge::Count(n)) => {
                 // Right of the content, whose surface leaves room for it (Content::Clock).
