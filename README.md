@@ -22,10 +22,15 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
   Click an app's icon in the mixer to mute it.
 - **A calendar.**
   Click the clock for a month view right above it, in your locale's language and first day of the week.
-  Scroll or use the arrows to change months, and click the date at the top to come back to today.
-  Windows' notifications are in the clock's right-click menu.
-- **Start and Quick Settings.**
-  Start opens Windows' Start menu, and right-clicking it opens system tools, power options, and the dock's own options.
+  Scroll or use the arrows to change months, and click the month's name to come back to today.
+  A Notifications tile above the month opens Windows' notification center, and the count of unread notifications shows next to the clock.
+- **Start.**
+  Click Start or tap the Windows key, and the dock becomes a search bar, with a box of apps above it: your Start pins and every app, or, as you type, the apps that match.
+  Enter opens the top match, and Ctrl+Enter opens it as administrator.
+  Start learns from what you pick: open Chrome from "ch" once, and "ch" finds Chrome first after that.
+  Right-click an app to pin it to Start or to the dock, and use the power button for lock, sleep, restart, and shut down.
+  Right-clicking Start opens system tools, power options, and the dock's own options.
+- **Quick Settings.**
   The network icon opens Windows' Quick Settings.
 - **Staying out of the way.**
   Auto-hide slides the dock off the screen until the cursor reaches the bottom edge under it.
@@ -53,7 +58,7 @@ If the dock ever stops without restoring the taskbar, run `win-dock --restore` f
   Apps' notification icons and taskbar-button calls (badges, progress) reach the dock first, and the dock passes everything on to explorer, so nothing is lost.
   Apps that started before the dock keep sending badges to explorer's taskbar, so the dock loads a small hook into that explorer thread, which passes them on to the dock while it runs.
 - **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
-- **Files**: the dock keeps its log, pins, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\win-dock\`.
+- **Files**: the dock keeps its log, pins, Start pins, what Start learned, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\win-dock\`.
   It sends nothing off your machine.
 
 These flags are for a terminal:
@@ -66,13 +71,14 @@ These flags are for a terminal:
 | `--no-tray` | Leaves the notification area to explorer |
 | `--list` | Prints every top-level window and why it is or isn't in the dock |
 | `--pins` | Prints the pins, after syncing them with the taskbar's |
-| `--poke <pop-up>` | Opens `menu`, `mixer`, `calendar`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
+| `--poke <pop-up>` | Opens `menu`, `mixer`, `calendar`, `start`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
 | `--showcase <words>` | Leaves apps, tray icons, and mixer rows whose name or program path contains one of the comma-separated words out of the running dock, for screenshots; without words it brings them back |
 
 ## Known limits
 
 - The dock lives on the primary monitor only.
-- Start, Quick Settings, and the notification center are Windows' own, so they open where Windows puts them, and Start doesn't move up when the dock is taller than the taskbar.
+- Quick Settings and the notification center are Windows' own, so they open where Windows puts them.
+- Start finds apps only, not files, settings, or web results.
 - The calendar shows the month only, without your events.
 - On Windows 11 before 24H2, starting `win-dock.exe` from Explorer also opens a console window.
 - It's a prototype: expect rough edges.

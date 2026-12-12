@@ -6,6 +6,7 @@
 //!   win-dock --list          print every top-level window and why it is / isn't in the dock
 //!   win-dock --restore       bring the taskbar back after the dock was killed
 
+mod apps;
 mod calendar;
 mod dock;
 mod droptarget;
@@ -18,7 +19,9 @@ mod pins;
 mod popup;
 mod preview;
 mod scene;
+mod search;
 mod settings;
+mod start;
 mod status;
 mod taskband;
 mod taskbar;
@@ -79,8 +82,9 @@ fn main() {
             Some("autohide") => 5,
             Some("peek") => 6,
             Some("calendar") => 7,
+            Some("start") => 8,
             _ => {
-                println!("--poke overflow|mixer|menu|calendar|preview|autohide|peek");
+                println!("--poke overflow|mixer|menu|calendar|start|preview|autohide|peek");
                 return;
             }
         };

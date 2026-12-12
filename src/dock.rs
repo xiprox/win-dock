@@ -22,7 +22,10 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RWIN,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -135,6 +138,9 @@ enum Kind {
     Network,
     Battery,
     Clock,
+    /// Start's search field and power button, while the dock is a search bar.
+    Search,
+    Power,
 }
 
 /// An app icon being dragged to a new place, or a tray icon being dragged to the overflow.
@@ -231,6 +237,10 @@ enum Action {
     Mixer(POINT),
     Calendar(POINT),
     Run(fn()),
+    /// Opens Start (the dock becomes a search bar), or closes it.
+    Start,
+    /// Start's power button: its menu.
+    Power(POINT),
 }
 
 struct Dock {
@@ -301,6 +311,8 @@ struct Dock {
     pin_drop: Option<usize>,
     /// Registered as an appbar (reserving its band): yes, unless auto-hide is on.
     appbar: bool,
+    /// Start is open: the bar is a search field (start.rs has the box above it).
+    searching: bool,
 }
 
 fn register_class(name: PCWSTR, proc: WNDPROC, hinst: HINSTANCE) {
@@ -407,6 +419,7 @@ pub fn run(opts: Options) {
             resize: None,
             pin_drop: None,
             appbar: false,
+            searching: false,
         };
         let _ = ChangeWindowMessageFilterEx(hwnd, dock.taskbar_created_msg, MSGFLT_ALLOW, None);
         DOCK.with(|d| *d.borrow_mut() = Some(dock));
@@ -432,6 +445,12 @@ pub fn run(opts: Options) {
         }
         let _ = RegisterShellHookWindow(hwnd);
         crate::droptarget::register(hwnd);
+        // Start's app list, read ahead so the first opening has it; and the Windows key
+        // opens our Start, in place of the taskbar's.
+        crate::apps::refresh(hwnd, crate::start::WM_APP_APPS);
+        if opts.hide_taskbar {
+            install_win_key_hook();
+        }
         install_hooks();
         SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -455,6 +474,12 @@ pub fn run(opts: Options) {
 
 /// Puts everything back. Runs on WM_DESTROY (menu Quit, Ctrl+C, --quit, logoff).
 fn shutdown() {
+    let kb = WIN_KEY_HOOK.swap(0, Ordering::SeqCst);
+    if kb != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(kb as _));
+        }
+    }
     HOOKS.with(|h| {
         for hook in h.borrow_mut().drain(..) {
             unsafe {
@@ -594,6 +619,80 @@ fn install_hooks() {
             HOOKS.with(|v| v.borrow_mut().push(h));
         }
     }
+}
+
+// ---- The Windows key ----------------------------------------------------------------------
+//
+// A tap of the Windows key on its own opens our Start; combinations (Win+E, Win+Shift+S...)
+// work as usual. Windows opens its own Start when the key comes up with nothing pressed in
+// between, so on a lone tap the hook holds the release back and replays it after an
+// unassigned key (vkE8), the mask AutoHotkey uses: Windows sees a combination and stays out.
+
+static WIN_KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// The Windows key is down, and whether another key went down meanwhile.
+    static WIN_HELD: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// dwExtraInfo of the key events the hook sends itself.
+const OUR_KEYS: usize = 0x5D0C_4B45;
+const VK_MASK: u16 = 0xE8;
+
+fn install_win_key_hook() {
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok().map(|h| HINSTANCE(h.0));
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_proc), hinst, 0) {
+            Ok(h) => WIN_KEY_HOOK.store(h.0 as isize, Ordering::SeqCst),
+            Err(e) => log!("dock: no Windows-key hook: {e}"),
+        }
+    }
+}
+
+fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, up)| {
+            let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+            if vk == VK_LWIN || vk == VK_RWIN {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: OUR_KEYS } } }
+        })
+        .collect();
+    unsafe {
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+unsafe extern "system" fn win_key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lp.0 != 0 {
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let vk = VIRTUAL_KEY(k.vkCode as u16);
+        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let is_win = vk == VK_LWIN || vk == VK_RWIN;
+        if k.dwExtraInfo != OUR_KEYS {
+            if is_win && down {
+                if WIN_HELD.get().is_none() {
+                    WIN_HELD.set(Some(false));
+                }
+            } else if is_win {
+                let lone = WIN_HELD.take() == Some(false);
+                let mouse = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|b| unsafe { GetAsyncKeyState(b.0 as i32) } < 0);
+                if lone && !mouse {
+                    send_keys(&[(VIRTUAL_KEY(VK_MASK), false), (VIRTUAL_KEY(VK_MASK), true), (vk, true)]);
+                    let h = DOCK_HWND.load(Ordering::SeqCst);
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(h as _)), crate::start::WM_APP_START_KEY, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+            } else if down && WIN_HELD.get().is_some() {
+                WIN_HELD.set(Some(true));
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
 /// A click that arrives while the dock state is busy (re-entered from a modal loop) is
@@ -764,6 +863,58 @@ fn perform(hwnd: HWND, action: Action) {
             let gap = (6.0 * scale).round() as i32;
             crate::calendar::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
             note_closed(4, anchor.x);
+        }
+        Action::Start => {
+            if crate::start::is_open() {
+                crate::start::close();
+                return;
+            }
+            let Some((mut g, scale, mon, bar, docked)) = with_dock(|d| {
+                d.hover = None;
+                d.update_hover(None);
+                d.searching = true;
+                d.reveal();
+                d.layout();
+                d.redraw();
+                let bar = RECT {
+                    left: d.win.left + d.bar_l as i32,
+                    top: d.win.top,
+                    right: d.win.left + d.bar_r as i32,
+                    bottom: d.win.top + d.s(d.bar_h()) as i32,
+                };
+                let docked: Vec<String> = d.pins.iter().flat_map(|p| [Some(p.launch.clone()), p.target.clone()]).flatten().collect();
+                (d.scene.g.clone(), d.scale, d.mon, bar, docked)
+            }) else {
+                return;
+            };
+            let picks = crate::start::show(&mut g, bar, scale, mon, hwnd, docked);
+            with_dock(|d| {
+                d.searching = false;
+                if !picks.is_empty() {
+                    for p in &picks {
+                        d.pins.push(pins::resolve(p));
+                    }
+                    pins::save(&d.pins);
+                    d.refresh_windows(true);
+                }
+                d.layout();
+                d.redraw();
+            });
+        }
+        Action::Power(anchor) => {
+            let entries = [
+                entry("Lock", Cmd::Run(status::lock)),
+                entry("Sleep", Cmd::Run(status::sleep)),
+                entry("Restart", Cmd::Run(status::restart)),
+                entry("Shut down", Cmd::Run(status::shut_down)),
+                sep(),
+                entry("Sign out", Cmd::Run(status::sign_out)),
+            ];
+            // Over Start, which stays open behind the menu (unless something is chosen).
+            if let Some(cmd) = crate::start::hold(|| show_menu(hwnd, &entries, anchor)) {
+                crate::start::close();
+                run_cmd(hwnd, cmd);
+            }
         }
         Action::TrayPlacement(key, in_dock, pt) => {
             let text = if in_dock { "Move to the overflow" } else { "Show in the dock" };
@@ -1074,7 +1225,7 @@ impl Dock {
     /// Whatever keeps a revealed auto-hide dock up: the cursor on the bar (or the strip
     /// below it), an open pop-up or preview, a drag or resize.
     fn wants_up(&self) -> bool {
-        if menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
+        if self.searching || menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
             return true;
         }
         let mut pt = POINT::default();
@@ -1248,6 +1399,25 @@ impl Dock {
         // at its exact pixel size (two squares and a gap); it grows with the icons.
         let logo = start_logo_px(self.logo_unit());
         let m = ((bar_h - logo) / 2.0).round();
+
+        if self.searching {
+            // Start open: Start where it always is (from the bar's left edge), the search
+            // field, and the power button as far from the right edge as Start is from the
+            // left. Everything else fades away while the bar narrows to the box's width.
+            let bar_w = self.s(crate::start::WIDTH);
+            let bar_l = ((win_w - bar_w) / 2.0).round();
+            let start_l = bar_l + m;
+            items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
+            let power_w = self.s(STATUS_CELL);
+            let power_l = (bar_l + bar_w - m - logo / 2.0 - power_w / 2.0).round();
+            items.push(Item { kind: Kind::Search, l: start_l + logo + m, t: st_t, r: power_l - self.s(6.0), b: st_b });
+            items.push(Item { kind: Kind::Power, l: power_l, t: st_t, r: power_l + power_w, b: st_b });
+            self.bar_l = bar_l;
+            self.bar_r = bar_l + bar_w;
+            self.items = items;
+            self.apply_region();
+            return;
+        }
         let start_l = m - self.s(SIDE);
         items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
         // ...and the same space on its right before the first app.
@@ -1566,6 +1736,12 @@ impl Dock {
                     false,
                     Indicator::None,
                 ),
+                Kind::Search => {
+                    let text = crate::start::query();
+                    let key = format!("search:{w}:{text}");
+                    ("search".to_string(), Content::Search { text }, key, false, Indicator::None)
+                }
+                Kind::Power => ("power".to_string(), Content::Glyph { glyph: "\u{E7E8}".into(), alpha: 1.0 }, "glyph:\u{E7E8}:1".into(), false, Indicator::None),
             };
             // Badges: the overlay icon an app's window set (ITaskbarList3), and the clock's
             // unread notifications.
@@ -1579,6 +1755,17 @@ impl Dock {
         self.scene.instant = self.resize.is_some();
         let bar_h = self.s(self.bar_h());
         self.scene.sync((self.bar_l, 0.0, self.bar_r, bar_h), &specs);
+        // The search field's caret, after what's typed (scene.rs draws the text the same way).
+        let caret = self.items.iter().find(|it| it.kind == Kind::Search).map(|it| {
+            let s = self.scale;
+            let text = crate::start::query();
+            let x0 = (crate::scene::SEARCH_TEXT_X * s).round();
+            let max = (it.r - it.l - x0 - 12.0 * s).max(1.0);
+            let tw = if text.is_empty() { 0.0 } else { self.scene.g.layout(&text, crate::scene::SEARCH_TEXT_SIZE * s, false, 0, 4000.0).map(|l| l.w).unwrap_or(0.0) };
+            let h = (18.0 * s).round();
+            (it.l + x0 + tw.min(max), ((it.t + it.b - h) / 2.0).round(), h)
+        });
+        self.scene.set_caret(caret);
         // Drag feedback on tray icons: the drop preview and the icon being dragged away.
         let dragged = self.drag.as_ref().filter(|d| d.active).and_then(|d| d.tray);
         for it in &self.items {
@@ -1635,7 +1822,8 @@ impl Dock {
             },
             Kind::Battery => snap.battery.map(|(p, c)| format!("Battery {p}%{}", if c { ", plugged in" } else { "" })).unwrap_or_default(),
             Kind::Clock => snap.long_date.clone(),
-            Kind::Sep => String::new(),
+            Kind::Power => "Power".to_string(),
+            Kind::Sep | Kind::Search => String::new(),
         }
     }
 
@@ -1697,7 +1885,7 @@ impl Dock {
             Some(it) => {
                 let hl = match it.kind {
                     Kind::Tray(_) => Some((it.l + 1.0, it.t + 1.0, it.r - 1.0, it.b - 1.0)),
-                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
+                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock | Kind::Power => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
                     _ => None,
                 };
                 ((it.l + it.r) / 2.0, hl)
@@ -2147,7 +2335,8 @@ impl Dock {
             let _ = GetCursorPos(&mut cursor);
         }
         match (kind, button) {
-            (Kind::Start, WM_LBUTTONUP) => Action::Run(status::open_start_menu),
+            (Kind::Start, WM_LBUTTONUP) => Action::Start,
+            (Kind::Power, WM_LBUTTONUP) => Action::Power(anchor),
             (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.start_menu(), anchor),
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
             (Kind::App(i), WM_MBUTTONUP) => self.apps[i].launch_target().map(Action::Launch).unwrap_or(Action::None),
@@ -2562,6 +2751,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             unsafe { SetTimer(Some(hwnd), TIMER_PREVIEW_HIDE, 220, None) };
             return LRESULT(0);
         }
+        crate::start::WM_APP_START_QUERY => {
+            with_dock(|d| d.redraw());
+            return LRESULT(0);
+        }
+        crate::start::WM_APP_APPS => {
+            crate::start::apps_changed();
+            return LRESULT(0);
+        }
+        crate::start::WM_APP_START_KEY => {
+            // A tap of the Windows key: Start, or Start closed again. Not over a busy menu.
+            log!("dock: Windows key tapped (Start {})", if crate::start::is_open() { "open, closing" } else { "closed, opening" });
+            if crate::start::is_open() {
+                crate::start::close();
+                return LRESULT(0);
+            }
+            if menu::is_open() {
+                menu::close();
+            }
+            Action::Start
+        }
         tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS | crate::taskband::WM_APP_TASKBAND_CHANGED => {
             if with_dock(|d| {
                 d.layout();
@@ -2790,6 +2999,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         2 => find(&Kind::Volume).map(Action::Mixer),
                         3 => find(&Kind::Start).map(|a| Action::Menu(d.start_menu(), a)),
                         7 => find(&Kind::Clock).map(Action::Calendar),
+                        8 => Some(Action::Start),
                         _ => None,
                     }
                 })

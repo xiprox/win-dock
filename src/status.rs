@@ -304,6 +304,12 @@ pub fn restart() {
     run_hidden("shutdown.exe", "/r /t 0");
 }
 
+pub fn lock() {
+    unsafe {
+        let _ = windows::Win32::System::Shutdown::LockWorkStation();
+    }
+}
+
 /// Like Start's Shut down: a hybrid shutdown, so fast startup still works.
 pub fn shut_down() {
     run_hidden("shutdown.exe", "/s /hybrid /t 0");

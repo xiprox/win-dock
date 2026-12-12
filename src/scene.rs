@@ -40,8 +40,15 @@ pub enum Content {
     Text { text: String },
     /// `unread`: unread notifications, shown as an accent circle right of the text (0: none).
     Clock { time: String, date: String, unread: u32 },
+    /// Start's search field: a magnifier and what's typed (a hint while empty).
+    Search { text: String },
     Sep,
 }
+
+/// Where the search field's text starts, and its size (logical pixels); dock.rs puts the caret
+/// after the text with the same numbers.
+pub const SEARCH_TEXT_X: f32 = 42.0;
+pub const SEARCH_TEXT_SIZE: f32 = 14.0;
 
 pub struct ItemSpec {
     /// Stable identity across layouts (the same app keeps its visual and glides).
@@ -123,6 +130,9 @@ pub struct Scene {
     label_text: String,
     pub label_shown: bool,
     band_h: f32,
+    /// The search field's text caret, blinking, above the items.
+    caret: SpriteVisual,
+    caret_at: Option<(f32, f32, f32)>,
 }
 
 /// A hover label's card size for text `tw`×`th` (the preview's label row uses the same).
@@ -192,6 +202,10 @@ impl Scene {
         kids.InsertAtTop(&tint)?;
         kids.InsertAtTop(&highlight)?;
         kids.InsertAtTop(&items_root)?;
+        let caret = c.CreateSpriteVisual()?;
+        caret.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.95).ui())?)?;
+        caret.SetOpacity(0.0)?;
+        kids.InsertAtTop(&caret)?;
 
         // Light on the app icons: an ambient light keeps them at their normal brightness
         // (a lit visual is otherwise dark wherever no light reaches), and a point light
@@ -285,7 +299,47 @@ impl Scene {
             label_text: String::new(),
             label_shown: false,
             band_h,
+            caret,
+            caret_at: None,
         })
+    }
+
+    /// Shows the search field's caret at (x, y), `h` tall, blinking (solid again after each
+    /// move, so it's steady while typing), or hides it.
+    pub fn set_caret(&mut self, at: Option<(f32, f32, f32)>) {
+        if at == self.caret_at {
+            return;
+        }
+        let was_shown = self.caret_at.is_some();
+        self.caret_at = at;
+        let _ = (|| -> Result<()> {
+            let c = &self.g.c;
+            match at {
+                Some((x, y, h)) => {
+                    let w = (1.5 * self.scale).round().max(1.0);
+                    self.caret.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0.0 })?;
+                    self.caret.SetSize(Vector2 { X: w, Y: h.round() })?;
+                    let step = c.CreateLinearEasingFunction()?;
+                    let blink = c.CreateScalarKeyFrameAnimation()?;
+                    // Shown, then gone, 530 ms each (Windows' caret rate); a fade-in the
+                    // first time it appears.
+                    blink.InsertKeyFrameWithEasingFunction(0.0, if was_shown { 1.0 } else { 0.0 }, &step)?;
+                    blink.InsertKeyFrameWithEasingFunction(0.08, 1.0, &step)?;
+                    blink.InsertKeyFrameWithEasingFunction(0.5, 1.0, &step)?;
+                    blink.InsertKeyFrameWithEasingFunction(0.53, 0.0, &step)?;
+                    blink.InsertKeyFrameWithEasingFunction(0.97, 0.0, &step)?;
+                    blink.InsertKeyFrameWithEasingFunction(1.0, 1.0, &step)?;
+                    blink.SetDuration(ts(1060.0))?;
+                    blink.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                    self.caret.StartAnimation(h!("Opacity"), &blink)?;
+                }
+                None => {
+                    self.caret.StopAnimation(h!("Opacity"))?;
+                    self.caret.SetOpacity(0.0)?;
+                }
+            }
+            Ok(())
+        })();
     }
 
     pub fn resize(&mut self, w: f32, h: f32) {
@@ -731,6 +785,33 @@ impl Scene {
                     }
                     _ => None,
                 }
+            }
+            Content::Search { text } => {
+                let hgt = (spec.b - spec.t).round();
+                let glyph = self.g.layout("\u{E721}", 15.0 * s, false, 1, 100.0);
+                let empty = text.is_empty();
+                let shown = if empty { "Search apps" } else { text.as_str() };
+                let x = (SEARCH_TEXT_X * s).round();
+                let max = (w - x - 12.0 * s).max(1.0);
+                let tl = self.g.layout(shown, SEARCH_TEXT_SIZE * s, false, 0, 4000.0);
+                self.g.surface(w, hgt, |dc| {
+                    Gfx::fill_round(dc, rect(0.0, 0.0, w, hgt), hgt / 2.0, Rgba(1.0, 1.0, 1.0, 0.07));
+                    if let Some(g) = &glyph {
+                        Gfx::draw_layout(dc, g, (16.0 * s).round(), ((hgt - g.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 0.7));
+                    }
+                    if let Some(tl) = &tl {
+                        // Long text shows its end, where the caret is.
+                        let tx = if tl.w > max { x + max - tl.w } else { x };
+                        unsafe {
+                            use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
+                            dc.PushAxisAlignedClip(&rect(x, 0.0, x + max, hgt), D2D1_ANTIALIAS_MODE_ALIASED);
+                        }
+                        Gfx::draw_layout(dc, tl, tx, ((hgt - tl.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, if empty { 0.45 } else { 0.96 }));
+                        unsafe {
+                            dc.PopAxisAlignedClip();
+                        }
+                    }
+                })
             }
             Content::Sep => None,
         };
