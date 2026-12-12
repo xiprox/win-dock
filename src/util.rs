@@ -12,10 +12,14 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId, InternalGetWindowText};
 use windows::core::PWSTR;
 
-/// Everything the dock writes at runtime (log, taskbar restore state, pins) lives in
-/// `<project>/state`, so the prototype never scatters files around the machine.
+/// Everything the dock writes at runtime (log, taskbar restore state, pins, settings) lives
+/// in one folder: `%LOCALAPPDATA%\rust-dock` for a release build, and `<project>\state` for
+/// a debug build, so a dock under development never touches an installed one's files.
 pub fn state_dir() -> PathBuf {
+    #[cfg(debug_assertions)]
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("state");
+    #[cfg(not(debug_assertions))]
+    let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rust-dock");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
