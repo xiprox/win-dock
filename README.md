@@ -1,0 +1,87 @@
+# rust-dock
+
+A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
+
+![The dock at the bottom of the screen, with the Start button's menu of system tools open on the left and the volume mixer's per-app sliders open on the right](.github/readme/dock.png)
+
+## What it does
+
+- **Your apps.**
+  The dock takes its pins from the Windows taskbar, and each time it starts, pins added or removed on the taskbar since follow.
+  Drag an icon to move it, and drop a shortcut, a program, or an app from Start's list onto the dock to pin it there.
+  A dot under an icon means the app is running, a bar means it's in front, and an orange dot means it wants your attention.
+- **Window previews.**
+  Hover an app to see live thumbnails of its windows.
+  Rest on a thumbnail to peek at that window, click it to switch, or click its × or middle-click it to close it.
+- **The tray.**
+  The notification area's icons sit in the dock, and the chevron opens the rest.
+  Drag an icon between the two to choose where it lives.
+  Badges apps put on their taskbar buttons, such as Discord's unread count, show on their dock icons.
+- **A volume mixer.**
+  Click the volume icon for a slider per app playing sound, and one for everything.
+  Click an app's icon in the mixer to mute it.
+- **Start, the clock, and Quick Settings.**
+  Start opens Windows' Start menu, and right-clicking it opens system tools, power options, and the dock's own options.
+  The clock opens Windows' notifications and calendar, and the network icon opens Quick Settings.
+- **Staying out of the way.**
+  Auto-hide slides the dock off the screen until the cursor reaches the bottom edge under it.
+  Drag the dock's top edge to resize it, or lock its size from the right-click menu.
+  The dock steps aside for fullscreen games and videos.
+
+## How to install it
+
+rust-dock runs on Windows 11 (x64).
+
+1. Download `rust-dock.exe` from the [latest release](https://github.com/xiprox/rust-dock/releases/latest).
+2. Run it.
+   It isn't signed, so the first time, Windows SmartScreen stops it: click "More info", then "Run anyway".
+   The taskbar disappears and the dock takes its place.
+3. To bring the taskbar back, right-click Start or an empty spot on the dock and choose "Quit dock and restore the taskbar".
+
+The dock doesn't start with Windows by itself.
+To start it at login, put a shortcut to `rust-dock.exe` in the Startup folder: press Win+R, type `shell:startup`, and press Enter.
+If the dock ever stops without restoring the taskbar, run `rust-dock --restore` from a terminal.
+
+## How it works
+
+- **The taskbar** stays in Windows, hidden: the dock sets it to auto-hide and hides its window while the dock runs, and puts both back when it quits, even after a crash.
+- **The tray** works because the dock creates a window of the taskbar's own class, `Shell_TrayWnd`, ahead of explorer's.
+  Apps' notification icons and taskbar-button calls (badges, progress) reach the dock first, and the dock passes everything on to explorer, so nothing is lost.
+- **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
+- **Files**: the dock keeps its log, pins, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\rust-dock\`.
+  It sends nothing off your machine.
+
+These flags are for a terminal:
+
+| Flag | What it does |
+| --- | --- |
+| `--quit` | Asks the running dock to quit, which restores the taskbar |
+| `--restore` | Brings the taskbar back after the dock was killed |
+| `--keep-taskbar` | Runs the dock beside the taskbar instead of replacing it |
+| `--no-tray` | Leaves the notification area to explorer |
+| `--list` | Prints every top-level window and why it is or isn't in the dock |
+| `--pins` | Prints the pins, after syncing them with the taskbar's |
+| `--poke <pop-up>` | Opens `menu`, `mixer`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
+
+## Known limits
+
+- The dock lives on the primary monitor only.
+- Start, Quick Settings, and the notification center are Windows' own, so they open where Windows puts them, and Start doesn't move up when the dock is taller than the taskbar.
+- On Windows 11 before 24H2, starting `rust-dock.exe` from Explorer also opens a console window.
+- It's a prototype: expect rough edges.
+
+## How to build it
+
+With stable Rust installed, run this from the repository's root:
+
+```powershell
+cargo build --release
+```
+
+Running it replaces your taskbar, so quit it with `rust-dock --quit` before rebuilding.
+A debug build keeps its files in `state\` in the repository instead of `%LOCALAPPDATA%`.
+`tools\showcase.ps1` retakes the image at the top of this page from the running dock.
+
+## License
+
+[MIT](LICENSE)
