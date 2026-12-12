@@ -1,27 +1,36 @@
 //! Start: the dock's own app launcher, in place of Windows' Start menu. Clicking Start (or
-//! tapping the Windows key) turns the dock into a search bar (dock.rs draws the field) and
-//! opens this box above it. With nothing typed it shows your Start pins (a list of its own,
-//! apart from the dock's) and every app; typing shows the matching apps, best first, and Enter
-//! opens the top one. search.rs learns from each pick, so "ch" + Enter opens Chrome once
-//! you've opened it that way.
+//! tapping the Windows key) turns the dock into a search bar (dock.rs draws the field, an All
+//! apps button and the power button) and opens this box above it.
 //!
-//! The box is the active window while it's open, so it gets the keyboard. It closes when
-//! another window takes over, on Esc with nothing typed, or on a second press of Start.
+//! The box shows your Start pins (a list of its own, apart from the dock's), or a short
+//! invitation to pin some while there are none. Typing replaces them with the matching apps,
+//! best first, and Enter opens the top one; search.rs learns from each pick, so "ch" + Enter
+//! opens Chrome once you've opened it that way. The All apps button lists every app instead,
+//! for clicking around. The box is only as tall as what it shows, and grows or shrinks
+//! upwards from the bar as that changes.
+//!
+//! The box is the active window while it's open, so it gets the keyboard (with Ctrl+A, C, X
+//! and V on the search text). It closes when another window takes over, on Esc with nothing
+//! typed, or on a second press of Start.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use windows::UI::Composition::{ContainerVisual, SpriteVisual};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry, ContainerVisual, SpriteVisual};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, SetWindowRgn};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, h, w};
+use windows_numerics::{Vector2, Vector3};
 
 use crate::apps::AppEntry;
-use crate::gfx::{Gfx, Rgba, Surface};
+use crate::gfx::{Gfx, Rgba, Surface, ts};
 use crate::menu::MenuItem;
 use crate::popup::{self, Card};
 use crate::search::{self, Learned};
@@ -37,37 +46,72 @@ pub const WM_APP_START_KEY: u32 = WM_APP + 9;
 /// The bar's width while it's a search bar, and the box's (logical pixels).
 pub const WIDTH: f32 = 640.0;
 const PAD: f32 = 12.0;
-const HEADER_H: f32 = 30.0;
 const COLS: usize = 6;
-const PIN_ROWS: usize = 2;
+const PIN_ROWS_MAX: usize = 4;
 const CELL_H: f32 = 88.0;
-const LIST_ROW_H: f32 = 36.0;
-const LIST_ROWS: usize = 7;
-const RESULT_ROW_H: f32 = 42.0;
+const ROW_H: f32 = 40.0;
+/// List rows shown at most (results, All apps); more scroll.
+const ROWS_MAX: usize = 10;
 const RESULTS_MAX: usize = 60;
+/// The empty state's height: an icon, two lines, the All apps button.
+const EMPTY_H: f32 = 228.0;
+/// How long the box takes to grow or shrink to new content.
+const RESIZE_MS: f32 = 170.0;
 
-/// Something in the box that can be picked: a Start pin, or a row of the list shown (every
-/// app with nothing typed, the matches otherwise).
+/// Takes the keyboard back from explorer just after a Windows-key opening.
+const TIMER_REFOCUS: usize = 0x57A1;
+/// Shrinks the window's region once the box has finished shrinking.
+const TIMER_REGION: usize = 0x57A2;
+/// How long after opening a loss of the keyboard to the taskbar counts as explorer's doing.
+const REFOCUS_GRACE_MS: u128 = 700;
+
+/// What the box shows with nothing typed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Pins,
+    AllApps,
+}
+
+/// Something in the box that can be picked: a Start pin, a row of the list shown (the
+/// matches, or every app), or the empty state's All apps button.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Spot {
     Pin(usize),
     Row(usize),
+    AllApps,
+}
+
+/// The parts of the card that follow its height.
+struct Frame {
+    /// The card's outline (backdrop, tint, edge and shadow follow it).
+    geom: CompositionRoundedRectangleGeometry,
+    edge: CompositionLinearGradientBrush,
+    /// Holds the content, at the card's top-left; clipped to the card.
+    content: ContainerVisual,
+    clip: CompositionRoundedRectangleGeometry,
 }
 
 struct State {
     card: Card,
+    frame: Frame,
     g: Gfx,
     s: f32,
     mon: RECT,
     notify: HWND,
     w: f32,
-    h: f32,
+    /// The tallest the box gets (the window's size), and its height now.
+    max_h: f32,
+    cur_h: f32,
+    margin: f32,
     apps: Vec<AppEntry>,
     /// Start pins: AppsFolder ids, in order.
     pins: Vec<String>,
     /// What the dock has pinned (launch strings and targets), lowercased.
     docked: Vec<String>,
     query: String,
+    /// Ctrl+A: the whole query is selected (typing replaces it).
+    selected: bool,
+    view: View,
     /// The matches for `query`: indices into `apps`, best first.
     results: Vec<usize>,
     sel: Option<Spot>,
@@ -92,15 +136,11 @@ struct State {
     done: bool,
 }
 
-/// Timer that takes the keyboard back from explorer just after a Windows-key opening.
-const TIMER_REFOCUS: usize = 0x57A1;
-/// How long after opening a loss of the keyboard to the taskbar counts as explorer's doing.
-const REFOCUS_GRACE_MS: u128 = 700;
-
 thread_local! {
     static START: RefCell<Option<State>> = const { RefCell::new(None) };
     /// Loaded once and kept: a correction ("not that one") spans two openings of Start.
     static LEARNED: RefCell<Option<Learned>> = const { RefCell::new(None) };
+    static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn pins_file() -> PathBuf {
@@ -147,9 +187,26 @@ pub fn close() {
     });
 }
 
-/// What's typed (empty while closed).
-pub fn query() -> String {
-    START.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|s| s.query.clone()))).unwrap_or_default()
+/// What's typed, and whether it's all selected (empty while closed).
+pub fn field() -> (String, bool) {
+    START.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|s| (s.query.clone(), s.selected)))).unwrap_or_default()
+}
+
+/// The All apps button: every app in the box, or back to the pins. Searching, it shows every
+/// app in place of the matches.
+pub fn toggle_all_apps() {
+    START.with(|c| {
+        let Ok(mut c) = c.try_borrow_mut() else { return };
+        let Some(s) = c.as_mut() else { return };
+        if s.typed() {
+            s.query.clear();
+            s.selected = false;
+            s.view = View::AllApps;
+        } else {
+            s.view = if s.view == View::AllApps { View::Pins } else { View::AllApps };
+        }
+        query_changed(s);
+    });
 }
 
 /// The app list was read again.
@@ -205,6 +262,214 @@ fn take_back(hwnd: HWND) {
     });
 }
 
+// ---- The card ------------------------------------------------------------------------------
+
+/// The window and its card: as wide as the bar and as tall as the box can get, with the card
+/// at the bottom, `h0` tall to start with. Opens like the other pop-ups (fades in, rises a
+/// few pixels), taking the keyboard unless `--poke` asked for a passive one.
+#[allow(clippy::too_many_arguments)]
+fn open_card(g: &mut Gfx, w: f32, max_h: f32, h0: f32, anchor: POINT, s: f32, mon: RECT) -> Option<(Card, Frame, f32)> {
+    let px = |v: f32| (v * s).round();
+    let margin = px(28.0);
+    let x = (anchor.x as f32 - w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - w - px(8.0)).round();
+    let y = (anchor.y as f32 - max_h).round();
+    let passive = popup::PASSIVE.with(|p| p.replace(false));
+    let hwnd = unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        if !REGISTERED.replace(true) {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: w!("WinDockStart"),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+        }
+        let mut ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        if passive {
+            ex |= WS_EX_NOACTIVATE;
+        }
+        let hwnd = CreateWindowExW(
+            ex,
+            w!("WinDockStart"),
+            w!("win-dock Start"),
+            WS_POPUP,
+            (x - margin) as i32,
+            (y - margin) as i32,
+            (w + margin * 2.0) as i32,
+            (max_h + margin * 2.0) as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()?;
+        let on: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        let corner = DWMWCP_DONOTROUND.0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+        hwnd
+    };
+    let built = (|| -> Result<(DesktopWindowTarget, ContainerVisual, Frame)> {
+        let c = g.c.clone();
+        let (target, top) = g.target(hwnd)?;
+        let radius = px(8.0);
+        let card = c.CreateContainerVisual()?;
+        let geom = c.CreateRoundedRectangleGeometry()?;
+        geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        geom.SetOffset(Vector2 { X: 0.0, Y: max_h - h0 })?;
+        geom.SetSize(Vector2 { X: w, Y: h0 })?;
+        // The shadow, on a plain sprite that follows the outline.
+        let shadow = c.CreateDropShadow()?;
+        shadow.SetBlurRadius(26.0 * s)?;
+        shadow.SetOpacity(0.5)?;
+        shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
+        let host = c.CreateSpriteVisual()?;
+        host.SetShadow(&shadow)?;
+        let follow_off = c.CreateExpressionAnimationWithExpression(h!("Vector3(g.Offset.X, g.Offset.Y, 0)"))?;
+        follow_off.SetReferenceParameter(h!("g"), &geom)?;
+        host.StartAnimation(h!("Offset"), &follow_off)?;
+        let follow_size = c.CreateExpressionAnimationWithExpression(h!("g.Size"))?;
+        follow_size.SetReferenceParameter(h!("g"), &geom)?;
+        host.StartAnimation(h!("Size"), &follow_size)?;
+        card.Children()?.InsertAtTop(&host)?;
+        let backdrop = c.CreateSpriteVisual()?;
+        backdrop.SetSize(Vector2 { X: w, Y: max_h })?;
+        backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+        backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+        card.Children()?.InsertAtTop(&backdrop)?;
+        let tint = c.CreateShapeVisual()?;
+        tint.SetSize(Vector2 { X: w, Y: max_h })?;
+        let fill = c.CreateSpriteShapeWithGeometry(&geom)?;
+        fill.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.82).ui())?)?;
+        tint.Shapes()?.Append(&fill)?;
+        // The hairline edge, half a pixel inside the outline.
+        let bgeom = c.CreateRoundedRectangleGeometry()?;
+        bgeom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
+        let edge_off = c.CreateExpressionAnimationWithExpression(h!("Vector2(g.Offset.X + 0.5, g.Offset.Y + 0.5)"))?;
+        edge_off.SetReferenceParameter(h!("g"), &geom)?;
+        bgeom.StartAnimation(h!("Offset"), &edge_off)?;
+        let edge_size = c.CreateExpressionAnimationWithExpression(h!("Vector2(g.Size.X - 1, g.Size.Y - 1)"))?;
+        edge_size.SetReferenceParameter(h!("g"), &geom)?;
+        bgeom.StartAnimation(h!("Size"), &edge_size)?;
+        let border = c.CreateSpriteShapeWithGeometry(&bgeom)?;
+        let edge = g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, max_h)?;
+        edge.SetStartPoint(Vector2 { X: 0.0, Y: max_h - h0 })?;
+        edge.SetEndPoint(Vector2 { X: 0.0, Y: max_h })?;
+        border.SetStrokeBrush(&edge)?;
+        border.SetStrokeThickness(1.0)?;
+        tint.Shapes()?.Append(&border)?;
+        card.Children()?.InsertAtTop(&tint)?;
+        // The content, at the card's top-left, cut off at its edges while it resizes.
+        let content = c.CreateContainerVisual()?;
+        content.SetOffset(Vector3 { X: 0.0, Y: max_h - h0, Z: 0.0 })?;
+        let clip = c.CreateRoundedRectangleGeometry()?;
+        clip.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        clip.SetSize(Vector2 { X: w, Y: h0 })?;
+        content.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        card.Children()?.InsertAtTop(&content)?;
+        top.Children()?.InsertAtTop(&card)?;
+        // Open: fade in while rising a few pixels into place.
+        card.SetOffset(Vector3 { X: margin, Y: margin + 8.0 * s, Z: 0.0 })?;
+        card.SetOpacity(0.0)?;
+        let rise = c.CreateVector3KeyFrameAnimation()?;
+        rise.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: margin, Y: margin, Z: 0.0 }, &g.ease)?;
+        rise.SetDuration(ts(180.0))?;
+        card.StartAnimation(h!("Offset"), &rise)?;
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
+        fade.SetDuration(ts(110.0))?;
+        card.StartAnimation(h!("Opacity"), &fade)?;
+        Ok((target, card, Frame { geom, edge, content, clip }))
+    })();
+    let (target, root, frame) = match built {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log!("start: build failed: {e}");
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return None;
+        }
+    };
+    set_region(hwnd, w, max_h, h0, margin);
+    unsafe {
+        if passive {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(Some(hwnd), popup::PASSIVE_TIMER, 3500, None);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+    // `rect` is where the card rests (popup::dismiss sinks it from there).
+    let card = Card { hwnd, _target: target, root, content: frame.content.clone(), rect: (margin, margin, margin + w, margin + max_h), passive };
+    Some((card, frame, margin))
+}
+
+/// The window takes the mouse only over the card (and the shadow round it): above a short
+/// box, clicks reach whatever is there.
+fn set_region(hwnd: HWND, w: f32, max_h: f32, h: f32, margin: f32) {
+    unsafe {
+        let rgn = CreateRectRgn(0, (max_h - h) as i32, (w + margin * 2.0) as i32, (max_h + margin * 2.0) as i32);
+        let _ = SetWindowRgn(hwnd, Some(rgn), true);
+    }
+}
+
+/// Grows or shrinks the card to fit its content, keeping its bottom where it is.
+fn fit_height(s: &mut State) {
+    let h = target_h(s).min(s.max_h);
+    if (h - s.cur_h).abs() < 0.5 {
+        return;
+    }
+    let grow = h > s.cur_h;
+    s.cur_h = h;
+    let top = s.max_h - h;
+    let _ = (|| -> Result<()> {
+        let c = s.g.c.clone();
+        let v2 = |to: Vector2| -> Result<windows::UI::Composition::Vector2KeyFrameAnimation> {
+            let a = c.CreateVector2KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &s.g.ease)?;
+            a.SetDuration(ts(RESIZE_MS))?;
+            Ok(a)
+        };
+        s.frame.geom.StartAnimation(h!("Offset"), &v2(Vector2 { X: 0.0, Y: top })?)?;
+        s.frame.geom.StartAnimation(h!("Size"), &v2(Vector2 { X: s.w, Y: h })?)?;
+        s.frame.clip.StartAnimation(h!("Size"), &v2(Vector2 { X: s.w, Y: h })?)?;
+        let a = c.CreateVector3KeyFrameAnimation()?;
+        a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 0.0, Y: top, Z: 0.0 }, &s.g.ease)?;
+        a.SetDuration(ts(RESIZE_MS))?;
+        s.frame.content.StartAnimation(h!("Offset"), &a)?;
+        s.frame.edge.SetStartPoint(Vector2 { X: 0.0, Y: top })?;
+        Ok(())
+    })();
+    if grow {
+        set_region(s.card.hwnd, s.w, s.max_h, h, s.margin);
+    } else {
+        unsafe {
+            SetTimer(Some(s.card.hwnd), TIMER_REGION, RESIZE_MS as u32 + 20, None);
+        }
+    }
+}
+
+/// The height the box wants for what it shows.
+fn target_h(s: &State) -> f32 {
+    let pad = s.px(PAD);
+    if s.typed() {
+        // One row for "No apps match" when nothing does.
+        pad * 2.0 + s.results.len().clamp(1, ROWS_MAX) as f32 * s.px(ROW_H)
+    } else if s.view == View::AllApps {
+        pad * 2.0 + s.apps.len().clamp(1, ROWS_MAX) as f32 * s.px(ROW_H)
+    } else if s.pins.is_empty() {
+        s.px(EMPTY_H)
+    } else {
+        pad * 2.0 + s.pins.len().div_ceil(COLS).min(PIN_ROWS_MAX) as f32 * s.px(CELL_H)
+    }
+}
+
 /// Opens Start above `bar` (the dock's bar, in screen coordinates) and runs it until it
 /// closes. `docked` lists the dock's pins (launch strings and targets), so "Pin to dock" is
 /// offered only for apps not there yet. Returns the "Pin to dock" picks, as pins.txt entries.
@@ -215,13 +480,16 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
     let s = scale;
     let px = |v: f32| (v * s).round();
     let w = (bar.right - bar.left) as f32;
-    let h = px(PAD) * 2.0 + px(HEADER_H) * 2.0 + px(CELL_H) * PIN_ROWS as f32 + px(LIST_ROW_H) * LIST_ROWS as f32;
+    let max_h = (px(PAD) * 2.0 + px(ROW_H) * ROWS_MAX as f32).max(px(PAD) * 2.0 + px(CELL_H) * PIN_ROWS_MAX as f32).max(px(EMPTY_H));
     let anchor = POINT { x: (bar.left + bar.right) / 2, y: bar.top - px(8.0) as i32 };
     crate::log!("start: open{}", if by_key { " (Windows key)" } else { "" });
     // Picks up apps installed since the last look; the list read earlier shows meanwhile.
     crate::apps::refresh(notify, WM_APP_APPS);
-    let Some(card) = popup::open(g, w!("WinDockStart"), Some(wndproc), w, h, anchor, s, mon) else { return Vec::new() };
-    let Ok(highlight) = popup::highlight(g, &card.content, s) else {
+    let pins = load_pins();
+    // Opens at the height of what it shows first.
+    let h0 = if pins.is_empty() { px(EMPTY_H) } else { px(PAD) * 2.0 + pins.len().div_ceil(COLS).min(PIN_ROWS_MAX) as f32 * px(CELL_H) };
+    let Some((card, frame, margin)) = open_card(g, w, max_h, h0, anchor, s, mon) else { return Vec::new() };
+    let Ok(highlight) = popup::highlight(g, &frame.content, s) else {
         unsafe {
             let _ = DestroyWindow(card.hwnd);
         }
@@ -229,16 +497,21 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
     };
     let mut state = State {
         card,
+        frame,
         g: g.clone(),
         s,
         mon,
         notify,
         w,
-        h,
+        max_h,
+        cur_h: h0,
+        margin,
         apps: crate::apps::list(),
-        pins: load_pins(),
+        pins,
         docked: docked.into_iter().map(|d| d.to_lowercase()).collect(),
         query: String::new(),
+        selected: false,
+        view: View::Pins,
         results: Vec::new(),
         sel: None,
         scroll: 0,
@@ -282,11 +555,15 @@ impl State {
 
     /// One line of text, cut short with an ellipsis past `max_w`.
     fn text(&mut self, t: &str, size: f32, bold: bool, max_w: f32, alpha: f32) -> Option<Surface> {
-        let key = (t.to_string(), (size * 10.0) as u32 + if bold { 100_000 } else { 0 }, max_w as u32, (alpha * 100.0) as u32);
+        self.text_in(t, size, bold, 0, max_w, alpha)
+    }
+
+    fn text_in(&mut self, t: &str, size: f32, bold: bool, font: u8, max_w: f32, alpha: f32) -> Option<Surface> {
+        let key = (t.to_string(), (size * 10.0) as u32 + if bold { 100_000 } else { 0 } + font as u32 * 1_000_000, max_w as u32, (alpha * 100.0) as u32);
         if let Some(v) = self.texts.get(&key) {
             return v.clone();
         }
-        let l = self.g.layout(t, size * self.s, bold, 0, max_w.max(1.0));
+        let l = self.g.layout(t, size * self.s, bold, font, max_w.max(1.0));
         let surf = l.and_then(|l| self.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, alpha))));
         if self.texts.len() > 800 {
             self.texts.clear();
@@ -305,21 +582,29 @@ impl State {
         surf
     }
 
+    /// The list shown (matches or every app), if it's a list.
     fn list_len(&self) -> usize {
-        if self.typed() { self.results.len() } else { self.apps.len() }
+        if self.typed() {
+            self.results.len()
+        } else if self.view == View::AllApps {
+            self.apps.len()
+        } else {
+            0
+        }
     }
 
     fn list_entry(&self, i: usize) -> Option<&AppEntry> {
-        if self.typed() { self.results.get(i).and_then(|&j| self.apps.get(j)) } else { self.apps.get(i) }
-    }
-
-    /// How many list rows fit.
-    fn rows_shown(&self) -> usize {
-        if self.typed() { ((self.h - self.px(PAD) * 2.0) / self.px(RESULT_ROW_H)).floor().max(1.0) as usize } else { LIST_ROWS }
+        if self.typed() {
+            self.results.get(i).and_then(|&j| self.apps.get(j))
+        } else if self.view == View::AllApps {
+            self.apps.get(i)
+        } else {
+            None
+        }
     }
 
     fn pins_shown(&self) -> usize {
-        if self.typed() { 0 } else { self.pins.len().min(COLS * PIN_ROWS) }
+        if self.typed() || self.view == View::AllApps { 0 } else { self.pins.len().min(COLS * PIN_ROWS_MAX) }
     }
 
     fn name_of(&self, id: &str) -> String {
@@ -334,6 +619,7 @@ impl State {
         match spot {
             Spot::Pin(i) => self.pins.get(i).cloned(),
             Spot::Row(i) => self.list_entry(i).map(|a| a.id.clone()),
+            Spot::AllApps => None,
         }
     }
 
@@ -344,7 +630,17 @@ impl State {
     }
 
     fn max_scroll(&self) -> usize {
-        self.list_len().saturating_sub(self.rows_shown())
+        self.list_len().saturating_sub(ROWS_MAX)
+    }
+
+    /// Mouse position (window coordinates) in card coordinates.
+    fn to_card(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.margin, y - self.margin - (self.max_h - self.cur_h))
+    }
+
+    fn on_card(&self, x: f32, y: f32) -> bool {
+        let (cx, cy) = self.to_card(x, y);
+        cx >= 0.0 && cx < self.w && cy >= 0.0 && cy < self.cur_h
     }
 }
 
@@ -363,21 +659,27 @@ fn refilter(s: &mut State) {
 fn query_changed(s: &mut State) {
     refilter(s);
     draw(s);
+    field_changed(s);
+}
+
+/// The dock redraws its search field (text or selection changed).
+fn field_changed(s: &State) {
     unsafe {
         let _ = PostMessageW(Some(s.notify), WM_APP_START_QUERY, WPARAM(0), LPARAM(0));
     }
 }
 
-/// Rebuilds the box's content for the current state.
+/// Rebuilds the box's content for the current state, and fits the box to it.
 fn draw(s: &mut State) {
     if let Err(e) = try_draw(s) {
         crate::log!("start: draw failed: {e}");
     }
+    fit_height(s);
     place_highlight(s);
 }
 
 fn try_draw(s: &mut State) -> Result<()> {
-    let content = s.card.content.clone();
+    let content = s.frame.content.clone();
     if let Some(old) = s.layer.take() {
         let _ = content.Children()?.Remove(&old);
     }
@@ -386,80 +688,123 @@ fn try_draw(s: &mut State) -> Result<()> {
     s.layer = Some(layer.clone());
     s.spots.clear();
     let (pad, w) = (s.px(PAD), s.w);
-    if !s.typed() {
-        // Start pins, then every app.
-        if let Some(t) = s.text("Pinned", 13.0, true, w, 0.92) {
-            popup::sprite(&s.g, &layer, &t, pad + s.px(8.0), pad + (s.px(HEADER_H) - t.h) / 2.0)?;
-        }
-        let grid_top = pad + s.px(HEADER_H);
-        let grid_h = s.px(CELL_H) * PIN_ROWS as f32;
-        if s.pins.is_empty() {
-            if let Some(t) = s.text("Right-click an app below to pin it here", 12.5, false, w, 0.5) {
-                popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, grid_top + (grid_h - t.h) / 2.0)?;
+    if s.typed() {
+        if s.results.is_empty() {
+            let note = format!("No apps match \u{201C}{}\u{201D}", s.query.trim());
+            if let Some(t) = s.text(&note, 13.0, false, w - pad * 4.0, 0.55) {
+                popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, pad + (s.px(ROW_H) - t.h) / 2.0)?;
             }
         } else {
-            let cw = ((w - pad * 2.0) / COLS as f32).floor();
-            let ip = s.px(36.0);
-            for i in 0..s.pins_shown() {
-                let id = s.pins[i].clone();
-                let name = s.name_of(&id);
-                let (col, row) = ((i % COLS) as f32, (i / COLS) as f32);
-                let (l, t) = (pad + col * cw, grid_top + row * s.px(CELL_H));
-                s.spots.push((Spot::Pin(i), (l + s.px(2.0), t + s.px(2.0), l + cw - s.px(2.0), t + s.px(CELL_H) - s.px(2.0))));
-                let icon_t = t + s.px(14.0);
-                if let Some(ic) = s.icon(&id, ip) {
-                    popup::sprite(&s.g, &layer, &ic, l + (cw - ip) / 2.0, icon_t)?;
-                }
-                if let Some(tx) = s.text(&name, 12.0, false, cw - s.px(10.0), 0.92) {
-                    popup::sprite(&s.g, &layer, &tx, l + (cw - tx.w) / 2.0, icon_t + ip + s.px(8.0))?;
-                }
-            }
+            rows(s, &layer)?;
         }
-        let list_head = grid_top + grid_h;
-        if let Some(t) = s.text("All apps", 13.0, true, w, 0.92) {
-            popup::sprite(&s.g, &layer, &t, pad + s.px(8.0), list_head + (s.px(HEADER_H) - t.h) / 2.0)?;
-        }
+    } else if s.view == View::AllApps {
         if s.apps.is_empty() {
-            if let Some(t) = s.text("Reading your apps…", 12.5, false, w, 0.5) {
-                popup::sprite(&s.g, &layer, &t, pad + s.px(8.0), list_head + s.px(HEADER_H) + s.px(8.0))?;
+            if let Some(t) = s.text("Reading your apps\u{2026}", 13.0, false, w, 0.55) {
+                popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, pad + (s.px(ROW_H) - t.h) / 2.0)?;
             }
+        } else {
+            rows(s, &layer)?;
         }
-        let (row_h, icon) = (s.px(LIST_ROW_H), s.px(24.0));
-        rows(s, &layer, list_head + s.px(HEADER_H), row_h, icon, 13.0)?;
-    } else if s.results.is_empty() {
-        if let Some(t) = s.text("No apps match", 13.0, false, w, 0.55) {
-            popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, (s.h - t.h) / 2.0)?;
-        }
+    } else if s.pins.is_empty() {
+        empty_state(s, &layer)?;
     } else {
-        let (row_h, icon) = (s.px(RESULT_ROW_H), s.px(28.0));
-        rows(s, &layer, pad, row_h, icon, 14.0)?;
+        pins(s, &layer)?;
     }
     Ok(())
 }
 
-/// The list's visible rows from `top`, and a scroll bar when it doesn't all fit.
-fn rows(s: &mut State, layer: &ContainerVisual, top: f32, row_h: f32, icon: f32, size: f32) -> Result<()> {
+/// The Start pins: icons with their names under them. A single row sits in the middle;
+/// more rows line up from the left, like a grid.
+fn pins(s: &mut State, layer: &ContainerVisual) -> Result<()> {
     let (pad, w) = (s.px(PAD), s.w);
+    let cw = ((w - pad * 2.0) / COLS as f32).floor();
+    let n = s.pins_shown();
+    let x0 = if n < COLS { ((w - cw * n as f32) / 2.0).round() } else { pad };
+    let ip = s.px(36.0);
+    for i in 0..n {
+        let id = s.pins[i].clone();
+        let name = s.name_of(&id);
+        let (col, row) = ((i % COLS) as f32, (i / COLS) as f32);
+        let (l, t) = (x0 + col * cw, pad + row * s.px(CELL_H));
+        s.spots.push((Spot::Pin(i), (l + s.px(2.0), t + s.px(2.0), l + cw - s.px(2.0), t + s.px(CELL_H) - s.px(2.0))));
+        let icon_t = t + s.px(14.0);
+        if let Some(ic) = s.icon(&id, ip) {
+            popup::sprite(&s.g, layer, &ic, l + (cw - ip) / 2.0, icon_t)?;
+        }
+        if let Some(tx) = s.text(&name, 12.0, false, cw - s.px(10.0), 0.92) {
+            popup::sprite(&s.g, layer, &tx, l + (cw - tx.w) / 2.0, icon_t + ip + s.px(8.0))?;
+        }
+    }
+    Ok(())
+}
+
+/// No pins yet: a pin in a soft circle, what pins are for and how to make one, and the way
+/// to every app.
+fn empty_state(s: &mut State, layer: &ContainerVisual) -> Result<()> {
+    let w = s.w;
+    let circle = s.px(56.0);
+    let glyph = s.text_in("\u{E718}", 22.0, false, 1, s.px(60.0), 0.85);
+    let title = s.text("Pin the apps you use most", 14.0, true, w - s.px(48.0), 0.95);
+    let sub = s.text("Right-click an app in your search results or in All apps, then choose Pin to Start.", 12.5, false, w - s.px(48.0), 0.55);
+    let label = s.text("All apps", 13.0, false, w, 0.95);
+    let chevron = s.text_in("\u{E76C}", 10.0, false, 1, s.px(30.0), 0.7);
+    let (title_h, sub_h) = (title.as_ref().map(|t| t.h).unwrap_or(0.0), sub.as_ref().map(|t| t.h).unwrap_or(0.0));
+    let (bh, bpad) = (s.px(34.0), s.px(16.0));
+    let label_w = label.as_ref().map(|t| t.w).unwrap_or(0.0);
+    let chev_w = chevron.as_ref().map(|t| t.w).unwrap_or(0.0);
+    let bw = (bpad * 2.0 + label_w + s.px(8.0) + chev_w).round();
+    let total = circle + s.px(14.0) + title_h + s.px(4.0) + sub_h + s.px(18.0) + bh;
+    let mut y = ((s.px(EMPTY_H) - total) / 2.0).round();
+    let cx = (w - circle) / 2.0;
+    popup::solid(&s.g, layer, Rgba(1.0, 1.0, 1.0, 0.07), cx.round(), y, circle, circle, circle / 2.0)?;
+    if let Some(gl) = &glyph {
+        popup::sprite(&s.g, layer, gl, cx + (circle - gl.w) / 2.0, y + (circle - gl.h) / 2.0)?;
+    }
+    y += circle + s.px(14.0);
+    if let Some(t) = &title {
+        popup::sprite(&s.g, layer, t, (w - t.w) / 2.0, y)?;
+    }
+    y += title_h + s.px(4.0);
+    if let Some(t) = &sub {
+        popup::sprite(&s.g, layer, t, (w - t.w) / 2.0, y)?;
+    }
+    y += sub_h + s.px(18.0);
+    // The All apps button: a pill, brighter when hovered (the highlight sits on it).
+    let bx = ((w - bw) / 2.0).round();
+    popup::solid(&s.g, layer, Rgba(1.0, 1.0, 1.0, 0.08), bx, y, bw, bh, bh / 2.0)?;
+    if let Some(t) = &label {
+        popup::sprite(&s.g, layer, t, bx + bpad, y + (bh - t.h) / 2.0)?;
+    }
+    if let Some(t) = &chevron {
+        popup::sprite(&s.g, layer, t, bx + bw - bpad - t.w, y + (bh - t.h) / 2.0)?;
+    }
+    s.spots.push((Spot::AllApps, (bx, y, bx + bw, y + bh)));
+    Ok(())
+}
+
+/// The list's visible rows (matches or every app), and a scroll bar when it doesn't all fit.
+fn rows(s: &mut State, layer: &ContainerVisual) -> Result<()> {
+    let (pad, w) = (s.px(PAD), s.w);
+    let (row_h, icon) = (s.px(ROW_H), s.px(26.0));
     let n = s.list_len();
-    let shown = s.rows_shown();
-    let end = (s.scroll + shown).min(n);
+    let end = (s.scroll + ROWS_MAX).min(n);
     for i in s.scroll..end {
         let Some(a) = s.list_entry(i).cloned() else { continue };
-        let y = top + (i - s.scroll) as f32 * row_h;
+        let y = pad + (i - s.scroll) as f32 * row_h;
         s.spots.push((Spot::Row(i), (pad, y + 1.0, w - pad, y + row_h - 1.0)));
         let ix = pad + s.px(10.0);
         if let Some(ic) = s.icon(&a.id, icon) {
             popup::sprite(&s.g, layer, &ic, ix, y + (row_h - icon) / 2.0)?;
         }
         let tx = ix + icon + s.px(12.0);
-        if let Some(t) = s.text(&a.name, size, false, w - pad - tx - s.px(12.0), 0.95) {
+        if let Some(t) = s.text(&a.name, 13.5, false, w - pad - tx - s.px(12.0), 0.95) {
             popup::sprite(&s.g, layer, &t, tx, y + (row_h - t.h) / 2.0)?;
         }
     }
-    if n > shown {
-        let track_t = top + s.px(4.0);
-        let track_h = row_h * shown as f32 - s.px(8.0);
-        let thumb_h = (track_h * shown as f32 / n as f32).max(s.px(24.0));
+    if n > ROWS_MAX {
+        let track_t = pad + s.px(4.0);
+        let track_h = row_h * ROWS_MAX as f32 - s.px(8.0);
+        let thumb_h = (track_h * ROWS_MAX as f32 / n as f32).max(s.px(24.0));
         let thumb_t = track_t + (track_h - thumb_h) * (s.scroll as f32 / s.max_scroll().max(1) as f32);
         let bar_w = s.px(3.0);
         popup::solid(&s.g, layer, Rgba(1.0, 1.0, 1.0, 0.25), w - s.px(7.0), thumb_t.round(), bar_w, thumb_h.round(), bar_w / 2.0)?;
@@ -476,44 +821,40 @@ fn spot_at(s: &State, x: f32, y: f32) -> Option<Spot> {
     s.spots.iter().find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3).map(|(sp, _)| *sp)
 }
 
-/// Moves the selection with the arrow keys: through the pins' grid, then down the list.
+/// Moves the selection with the arrow keys: through the pins' grid, or down the list.
 fn move_sel(s: &mut State, dx: i32, dy: i32) {
     let n = s.list_len();
     let pins = s.pins_shown();
-    let first_row = || if n > 0 { Some(Spot::Row(s.scroll.min(n - 1))) } else { None };
+    let empty_state = !s.typed() && s.view == View::Pins && s.pins.is_empty();
     let next = match s.sel {
+        None if empty_state => Some(Spot::AllApps),
         None if dy > 0 || dx > 0 => {
             if pins > 0 {
                 Some(Spot::Pin(0))
+            } else if n > 0 {
+                Some(Spot::Row(s.scroll.min(n - 1)))
             } else {
-                first_row()
+                None
             }
         }
         None => None,
+        Some(Spot::AllApps) => Some(Spot::AllApps),
         Some(Spot::Pin(i)) => {
             if dx != 0 {
                 let j = i as i32 + dx;
                 Some(Spot::Pin(if j >= 0 && (j as usize) < pins { j as usize } else { i }))
             } else if dy > 0 {
-                if i + COLS < pins { Some(Spot::Pin(i + COLS)) } else { first_row().or(Some(Spot::Pin(i))) }
+                Some(Spot::Pin(if i + COLS < pins { i + COLS } else { i }))
             } else {
                 Some(Spot::Pin(if i >= COLS { i - COLS } else { i }))
             }
         }
         Some(Spot::Row(i)) => {
+            let last = n.saturating_sub(1);
             if dy > 0 {
-                Some(Spot::Row((i + dy as usize).min(n.saturating_sub(1))))
+                Some(Spot::Row((i + dy as usize).min(last)))
             } else if dy < 0 {
-                let up = (-dy) as usize;
-                if i >= up {
-                    Some(Spot::Row(i - up))
-                } else if i > 0 {
-                    Some(Spot::Row(0))
-                } else if pins > 0 {
-                    Some(Spot::Pin(((pins - 1) / COLS) * COLS))
-                } else {
-                    Some(Spot::Row(0))
-                }
+                Some(Spot::Row(i.saturating_sub((-dy) as usize)))
             } else {
                 Some(Spot::Row(i))
             }
@@ -521,17 +862,21 @@ fn move_sel(s: &mut State, dx: i32, dy: i32) {
     };
     s.sel = next;
     if let Some(Spot::Row(i)) = s.sel {
-        let shown = s.rows_shown();
         if i < s.scroll {
             s.scroll = i;
-        } else if i >= s.scroll + shown {
-            s.scroll = i + 1 - shown;
+        } else if i >= s.scroll + ROWS_MAX {
+            s.scroll = i + 1 - ROWS_MAX;
         }
     }
     draw(s);
 }
 
 fn activate(s: &mut State, spot: Spot, elevated: bool) {
+    if spot == Spot::AllApps {
+        s.view = View::AllApps;
+        query_changed(s);
+        return;
+    }
     let Some(id) = s.spot_id(spot) else { return };
     if s.typed() {
         let q = s.query.clone();
@@ -544,25 +889,137 @@ fn activate(s: &mut State, spot: Spot, elevated: bool) {
     s.done = true;
 }
 
+// ---- The search text -------------------------------------------------------------------
+
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let mem = HGLOBAL(h.0);
+            let p = GlobalLock(mem) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 4096 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(mem);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn set_clipboard_text(owner: HWND, text: &str) {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+                let _ = GlobalUnlock(mem);
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// A character typed into the search: text, Backspace, and the Ctrl shortcuts (which arrive
+/// as control characters): A selects everything, C copies, X cuts, V pastes, Backspace takes
+/// the last word. With everything selected, what's typed or pasted replaces it.
 fn type_char(s: &mut State, c: u32) {
+    let had = std::mem::replace(&mut s.selected, false);
     match c {
+        // Ctrl+A.
+        0x01 => {
+            s.selected = !s.query.is_empty();
+            if s.selected != had {
+                field_changed(s);
+            }
+            return;
+        }
+        // Ctrl+C: what's selected, or all of it (there's nothing finer to select).
+        0x03 => {
+            s.selected = had;
+            if !s.query.is_empty() {
+                set_clipboard_text(s.card.hwnd, &s.query);
+            }
+            return;
+        }
+        // Ctrl+X.
+        0x18 => {
+            if s.query.is_empty() {
+                return;
+            }
+            set_clipboard_text(s.card.hwnd, &s.query);
+            s.query.clear();
+        }
+        // Ctrl+V: the clipboard's first line.
+        0x16 => {
+            let Some(text) = clipboard_text() else {
+                s.selected = had;
+                return;
+            };
+            let line: String = text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+            if had {
+                s.query.clear();
+            }
+            s.query.push_str(&line);
+        }
         0x08 => {
-            if s.query.pop().is_none() {
+            if had {
+                s.query.clear();
+            } else if s.query.pop().is_none() {
+                // Backspace on nothing: from All apps, back to the pins.
+                if s.view == View::AllApps {
+                    s.view = View::Pins;
+                    query_changed(s);
+                }
                 return;
             }
         }
         // Ctrl+Backspace: the last word.
         0x7F => {
-            let kept = s.query.trim_end().len();
-            s.query.truncate(kept);
-            let cut = s.query.rfind(' ').map(|i| i + 1).unwrap_or(0);
-            s.query.truncate(cut);
+            if had {
+                s.query.clear();
+            } else {
+                let kept = s.query.trim_end().len();
+                s.query.truncate(kept);
+                let cut = s.query.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                s.query.truncate(cut);
+            }
         }
         c if c >= 0x20 => match char::from_u32(c) {
-            Some(ch) => s.query.push(ch),
-            None => return,
+            Some(ch) => {
+                if had {
+                    s.query.clear();
+                }
+                s.query.push(ch);
+            }
+            None => {
+                s.selected = had;
+                return;
+            }
         },
-        _ => return,
+        _ => {
+            s.selected = had;
+            return;
+        }
     }
     query_changed(s);
 }
@@ -571,11 +1028,15 @@ fn key(s: &mut State, vk: VIRTUAL_KEY) {
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     match vk {
         VK_ESCAPE => {
-            if s.query.is_empty() {
-                s.done = true;
-            } else {
+            if s.typed() || s.selected {
                 s.query.clear();
+                s.selected = false;
                 query_changed(s);
+            } else if s.view == View::AllApps {
+                s.view = View::Pins;
+                query_changed(s);
+            } else {
+                s.done = true;
             }
         }
         // Ctrl+Enter (and Ctrl+Shift+Enter, as in Windows' Start): as administrator.
@@ -584,18 +1045,31 @@ fn key(s: &mut State, vk: VIRTUAL_KEY) {
                 activate(s, sp, ctrl);
             }
         }
+        VK_DELETE if s.selected => {
+            s.query.clear();
+            s.selected = false;
+            query_changed(s);
+        }
         VK_DOWN => move_sel(s, 0, 1),
         VK_UP => move_sel(s, 0, -1),
-        VK_LEFT if matches!(s.sel, Some(Spot::Pin(_))) => move_sel(s, -1, 0),
-        VK_RIGHT if matches!(s.sel, Some(Spot::Pin(_))) => move_sel(s, 1, 0),
-        VK_NEXT => move_sel(s, 0, s.rows_shown() as i32),
-        VK_PRIOR => move_sel(s, 0, -(s.rows_shown() as i32)),
+        VK_LEFT | VK_RIGHT | VK_HOME | VK_END => {
+            // The text has no caret to move: these just drop the selection, or move
+            // through the pins.
+            if s.selected {
+                s.selected = false;
+                field_changed(s);
+            } else if matches!(s.sel, Some(Spot::Pin(_))) && matches!(vk, VK_LEFT | VK_RIGHT) {
+                move_sel(s, if vk == VK_LEFT { -1 } else { 1 }, 0);
+            }
+        }
+        VK_NEXT => move_sel(s, 0, ROWS_MAX as i32),
+        VK_PRIOR => move_sel(s, 0, -(ROWS_MAX as i32)),
         _ => {}
     }
 }
 
 /// The right-click menu on an app. Runs outside the state's borrow: the menu has a message
-/// loop of its own, during which the dock reads `query()`.
+/// loop of its own, during which the dock reads `field()`.
 fn context_menu(hwnd: HWND, spot: Spot, pt: POINT) {
     let Some((id, pinned, docked, mut g, scale, mon)) = START.with(|c| {
         let mut c = c.try_borrow_mut().ok()?;
@@ -646,7 +1120,17 @@ fn context_menu(hwnd: HWND, spot: Spot, pt: POINT) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCHITTEST {
-        let hit = START.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().filter(|s| s.card.hwnd == hwnd).map(|s| popup::hit_test(&s.card, hwnd, lp))));
+        // The card is the window; the shadow round it lets the mouse through to the dock.
+        let hit = START.with(|c| {
+            let c = c.try_borrow().ok()?;
+            let s = c.as_ref().filter(|s| s.card.hwnd == hwnd)?;
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut r);
+            }
+            let (x, y) = ((get_x_lparam(lp.0) - r.left) as f32, (get_y_lparam(lp.0) - r.top) as f32);
+            Some(LRESULT(if s.on_card(x, y) { HTCLIENT as isize } else { HTTRANSPARENT as isize }))
+        });
         if let Some(r) = hit {
             return r;
         }
@@ -658,9 +1142,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if s.card.hwnd != hwnd {
             return false;
         }
-        let (l, t, r, b) = s.card.rect;
-        let (x, y) = (get_x_lparam(lp.0) as f32 - l, get_y_lparam(lp.0) as f32 - t);
-        let inside = x >= 0.0 && x < r - l && y >= 0.0 && y < b - t;
+        let (wx, wy) = (get_x_lparam(lp.0) as f32, get_y_lparam(lp.0) as f32);
+        let inside = s.on_card(wx, wy);
+        let (x, y) = s.to_card(wx, wy);
         match msg {
             WM_MOUSEMOVE => {
                 let spot = if inside { spot_at(s, x, y) } else { None };
@@ -685,7 +1169,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 true
             }
             WM_RBUTTONUP => {
-                if let Some(sp) = if inside { spot_at(s, x, y) } else { None } {
+                if let Some(sp) = if inside { spot_at(s, x, y) } else { None }.filter(|sp| *sp != Spot::AllApps) {
                     s.sel = Some(sp);
                     place_highlight(s);
                     let mut pt = POINT { x: get_x_lparam(lp.0), y: get_y_lparam(lp.0) };
@@ -715,6 +1199,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == popup::PASSIVE_TIMER => {
                 s.done = true;
+                true
+            }
+            WM_TIMER if wp.0 == TIMER_REGION => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_REGION);
+                }
+                set_region(hwnd, s.w, s.max_h, s.cur_h, s.margin);
                 true
             }
             WM_ACTIVATE => {

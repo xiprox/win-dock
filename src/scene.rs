@@ -40,8 +40,9 @@ pub enum Content {
     Text { text: String },
     /// `unread`: unread notifications, shown as an accent circle right of the text (0: none).
     Clock { time: String, date: String, unread: u32 },
-    /// Start's search field: a magnifier and what's typed (a hint while empty).
-    Search { text: String },
+    /// Start's search field: a magnifier and what's typed (a hint while empty), all of it
+    /// highlighted when `selected` (Ctrl+A).
+    Search { text: String, selected: bool },
     Sep,
 }
 
@@ -892,7 +893,7 @@ impl Scene {
                     _ => None,
                 }
             }
-            Content::Search { text } => {
+            Content::Search { text, selected } => {
                 let hgt = (spec.b - spec.t).round();
                 let glyph = self.g.layout("\u{E721}", 15.0 * s, false, 1, 100.0);
                 let empty = text.is_empty();
@@ -900,6 +901,7 @@ impl Scene {
                 let x = (SEARCH_TEXT_X * s).round();
                 let max = (w - x - 12.0 * s).max(1.0);
                 let tl = self.g.layout(shown, SEARCH_TEXT_SIZE * s, false, 0, 4000.0);
+                let selection = (*selected && !empty).then(|| crate::mixer::accent());
                 self.g.surface(w, hgt, |dc| {
                     Gfx::fill_round(dc, rect(0.0, 0.0, w, hgt), hgt / 2.0, Rgba(1.0, 1.0, 1.0, 0.07));
                     if let Some(g) = &glyph {
@@ -910,9 +912,13 @@ impl Scene {
                         let tx = if tl.w > max { x + max - tl.w } else { x };
                         unsafe {
                             use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
-                            dc.PushAxisAlignedClip(&rect(x, 0.0, x + max, hgt), D2D1_ANTIALIAS_MODE_ALIASED);
+                            dc.PushAxisAlignedClip(&rect(x - 3.0 * s, 0.0, x + max, hgt), D2D1_ANTIALIAS_MODE_ALIASED);
                         }
-                        Gfx::draw_layout(dc, tl, tx, ((hgt - tl.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, if empty { 0.45 } else { 0.96 }));
+                        let ty = ((hgt - tl.h) / 2.0).round();
+                        if let Some(accent) = selection {
+                            Gfx::fill_round(dc, rect(tx - 2.0 * s, ty, tx + tl.w + 2.0 * s, ty + tl.h), 3.0 * s, Rgba(accent.0, accent.1, accent.2, 0.6));
+                        }
+                        Gfx::draw_layout(dc, tl, tx, ty, Rgba(1.0, 1.0, 1.0, if empty { 0.45 } else { 0.96 }));
                         unsafe {
                             dc.PopAxisAlignedClip();
                         }

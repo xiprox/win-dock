@@ -140,8 +140,9 @@ enum Kind {
     Network,
     Battery,
     Clock,
-    /// Start's search field and power button, while the dock is a search bar.
+    /// Start's search field, All apps button and power button, while the dock is a search bar.
     Search,
+    AllApps,
     Power,
 }
 
@@ -1414,7 +1415,9 @@ impl Dock {
             items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
             let power_w = self.s(STATUS_CELL);
             let power_l = (bar_l + bar_w - m - logo / 2.0 - power_w / 2.0).round();
-            items.push(Item { kind: Kind::Search, l: start_l + logo + m, t: st_t, r: power_l - self.s(6.0), b: st_b });
+            let all_l = power_l - power_w - self.s(2.0);
+            items.push(Item { kind: Kind::Search, l: start_l + logo + m, t: st_t, r: all_l - self.s(6.0), b: st_b });
+            items.push(Item { kind: Kind::AllApps, l: all_l, t: st_t, r: all_l + power_w, b: st_b });
             items.push(Item { kind: Kind::Power, l: power_l, t: st_t, r: power_l + power_w, b: st_b });
             self.bar_l = bar_l;
             self.bar_r = bar_l + bar_w;
@@ -1741,10 +1744,11 @@ impl Dock {
                     Indicator::None,
                 ),
                 Kind::Search => {
-                    let text = crate::start::query();
-                    let key = format!("search:{w}:{text}");
-                    ("search".to_string(), Content::Search { text }, key, false, Indicator::None)
+                    let (text, selected) = crate::start::field();
+                    let key = format!("search:{w}:{selected}:{text}");
+                    ("search".to_string(), Content::Search { text, selected }, key, false, Indicator::None)
                 }
+                Kind::AllApps => ("allapps".to_string(), Content::Glyph { glyph: "\u{E71D}".into(), alpha: 1.0 }, "glyph:\u{E71D}:1".into(), false, Indicator::None),
                 Kind::Power => ("power".to_string(), Content::Glyph { glyph: "\u{E7E8}".into(), alpha: 1.0 }, "glyph:\u{E7E8}:1".into(), false, Indicator::None),
             };
             // Badges: the overlay icon an app's window set (ITaskbarList3), and the clock's
@@ -1772,7 +1776,7 @@ impl Dock {
         // The search field's caret, after what's typed (scene.rs draws the text the same way).
         let caret = self.items.iter().find(|it| it.kind == Kind::Search).map(|it| {
             let s = self.scale;
-            let text = crate::start::query();
+            let text = crate::start::field().0;
             let x0 = (crate::scene::SEARCH_TEXT_X * s).round();
             let max = (it.r - it.l - x0 - 12.0 * s).max(1.0);
             let tw = if text.is_empty() { 0.0 } else { self.scene.g.layout(&text, crate::scene::SEARCH_TEXT_SIZE * s, false, 0, 4000.0).map(|l| l.w).unwrap_or(0.0) };
@@ -1837,6 +1841,7 @@ impl Dock {
             Kind::Battery => snap.battery.map(|(p, c)| format!("Battery {p}%{}", if c { ", plugged in" } else { "" })).unwrap_or_default(),
             Kind::Clock => snap.long_date.clone(),
             Kind::Power => "Power".to_string(),
+            Kind::AllApps => "All apps".to_string(),
             Kind::Sep | Kind::Search => String::new(),
         }
     }
@@ -1899,7 +1904,7 @@ impl Dock {
             Some(it) => {
                 let hl = match it.kind {
                     Kind::Tray(_) => Some((it.l + 1.0, it.t + 1.0, it.r - 1.0, it.b - 1.0)),
-                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock | Kind::Power => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
+                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock | Kind::Power | Kind::AllApps => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
                     _ => None,
                 };
                 ((it.l + it.r) / 2.0, hl)
@@ -2357,6 +2362,7 @@ impl Dock {
         match (kind, button) {
             (Kind::Start, WM_LBUTTONUP) => Action::Start(false),
             (Kind::Power, WM_LBUTTONUP) => Action::Power(anchor),
+            (Kind::AllApps, WM_LBUTTONUP) => Action::Run(crate::start::toggle_all_apps),
             (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.start_menu(), anchor),
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
             (Kind::App(i), WM_MBUTTONUP) => self.apps[i].launch_target().map(Action::Launch).unwrap_or(Action::None),
