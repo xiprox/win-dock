@@ -565,10 +565,11 @@ impl Scene {
         }
     }
 
-    /// A tray icon being dragged away fades in its slot.
-    pub fn set_dim(&mut self, id: &str, dim: bool) {
+    /// Opacity of an item's content: tray icons being dragged (0.3, or nearly gone once a
+    /// drop would hide them) and drop previews (0.45); 1.0 otherwise.
+    pub fn set_opacity(&mut self, id: &str, opacity: f32) {
         if let Some(iv) = self.items.get(id) {
-            let _ = iv.sprite.SetOpacity(if dim { 0.3 } else { 1.0 });
+            let _ = iv.sprite.SetOpacity(opacity);
         }
     }
 

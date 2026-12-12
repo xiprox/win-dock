@@ -236,6 +236,10 @@ struct Dock {
     pid_exe: HashMap<u32, Option<String>>,
     /// The app (index) the preview logic last saw hovered, to act on transitions only.
     preview_hover: Option<usize>,
+    /// An overflow icon being dragged over the dock: shown dimmed where it would land.
+    tray_drop: Option<IconKey>,
+    /// A dock tray icon being dragged to where a drop would send it to the overflow.
+    tray_out: bool,
     flashing: HashSet<isize>,
     foreground: HWND,
     status: status::Shared,
@@ -330,6 +334,8 @@ pub fn run(opts: Options) {
             recover_attempts: HashMap::new(),
             pid_exe: HashMap::new(),
             preview_hover: None,
+            tray_drop: None,
+            tray_out: false,
             flashing: HashSet::new(),
             foreground: GetForegroundWindow(),
             status,
@@ -412,6 +418,11 @@ fn shutdown() {
         tray::send_taskbar_created_to(&owners);
     }
     log!("dock: shut down cleanly");
+}
+
+/// Called by the overflow pop-up while an icon is dragged: over the dock or not.
+pub fn drop_hover(key: Option<IconKey>) {
+    with_dock(|d| d.set_tray_drop(key));
 }
 
 pub fn emergency_restore() {
@@ -575,9 +586,7 @@ fn perform(hwnd: HWND, action: Action) {
                 return;
             };
             let gap = (6.0 * scale).round() as i32;
-            if crate::mixer::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon) {
-                status::open_sound_settings();
-            }
+            crate::mixer::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
             with_dock(|d| d.redraw());
         }
         Action::TrayPlacement(key, in_dock, pt) => {
@@ -814,8 +823,10 @@ impl Dock {
         x += sep_w + self.s(12.0);
 
         let all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden).collect();
-        let hidden_count = all.iter().filter(|i| !self.is_promoted(i)).count();
-        let icons: Vec<_> = all.into_iter().filter(|i| self.is_promoted(i)).collect();
+        // An icon dragged in from the overflow takes its future slot already.
+        let in_dock = |i: &tray::TrayIcon| self.is_promoted(i) || self.tray_drop == Some(i.key);
+        let hidden_count = all.iter().filter(|i| !in_dock(i)).count();
+        let icons: Vec<_> = all.into_iter().filter(|i| in_dock(i)).collect();
         let rows = if icons.len() > 6 { 2 } else { 1 };
         let cols = icons.len().div_ceil(rows).max(1);
         let cell = self.s(TRAY_CELL);
@@ -892,6 +903,10 @@ impl Dock {
     }
 
     fn set_promoted(&mut self, key: IconKey, promoted: bool) {
+        if self.tray_drop == Some(key) {
+            // The drop preview becomes the real thing, in place.
+            self.tray_drop = None;
+        }
         if let Some(icon) = tray::icons().into_iter().find(|i| i.key == key) {
             let guid = match key {
                 IconKey::Guid(g) => Some(g),
@@ -1060,8 +1075,31 @@ impl Dock {
             specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator });
         }
         self.scene.sync((self.bar_l, 0.0, self.bar_r, self.s(BAR_H)), &specs);
+        // Drag feedback on tray icons: the drop preview and the icon being dragged away.
+        let dragged = self.drag.as_ref().filter(|d| d.active).and_then(|d| d.tray);
+        for it in &self.items {
+            if let Kind::Tray(k) = it.kind {
+                let o = if self.tray_drop == Some(k) {
+                    0.45
+                } else if dragged == Some(k) {
+                    if self.tray_out { 0.12 } else { 0.3 }
+                } else {
+                    1.0
+                };
+                self.scene.set_opacity(&format!("tray:{k:?}"), o);
+            }
+        }
         let hover = self.hover;
         self.update_hover(hover);
+    }
+
+    /// The overflow pop-up reports a dragged icon over the dock (or not anymore).
+    fn set_tray_drop(&mut self, key: Option<IconKey>) {
+        if self.tray_drop != key {
+            self.tray_drop = key;
+            self.layout();
+            self.redraw();
+        }
     }
 
     fn label_for(&self, idx: usize) -> String {
@@ -1128,13 +1166,16 @@ impl Dock {
                             self.show_preview(i, item);
                         }
                     } else if changed {
-                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, 450, None);
+                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, 300, None);
                     }
                 }
                 None if changed => {
                     let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
                     if crate::preview::is_visible() {
-                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, 220, None);
+                        // On another dock item: go quickly. Off the dock: a little longer,
+                        // so the cursor can travel up into the preview.
+                        let ms = if idx.is_some() { 120 } else { 220 };
+                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, ms, None);
                     }
                 }
                 None => {}
@@ -1152,6 +1193,12 @@ impl Dock {
                 ((it.l + it.r) / 2.0, hl)
             }
             None => (0.0, None),
+        };
+        // While a dragged tray icon would be hidden on drop, the chevron is the target.
+        let hl = if self.tray_out {
+            self.items.iter().find(|i| i.kind == Kind::Overflow).map(|it| (it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0)))
+        } else {
+            hl
         };
         self.scene.set_highlight(hl);
         let band_w = (self.win.right - self.win.left) as f32;
@@ -1304,7 +1351,7 @@ impl Dock {
                 let id = d.id.clone();
                 self.pressed = None;
                 self.scene.press(&id, false);
-                self.scene.set_dim(&id, true);
+                self.scene.set_opacity(&id, 0.3);
                 self.hover = None;
                 self.update_hover(None);
                 if let Some(icon) = tray::icons().into_iter().find(|i| i.key == key).and_then(|i| i.hicon) {
@@ -1321,6 +1368,17 @@ impl Dock {
                 let _ = GetCursorPos(&mut pt);
             }
             crate::ghost::move_to(pt);
+            // Over the chevron or above the dock, a drop hides the icon: say so (its slot
+            // nearly empties and the chevron lights up). The layout doesn't shift, so the
+            // target can't move away from under the cursor.
+            let out = self.drop_hides(pt);
+            if out != self.tray_out {
+                self.tray_out = out;
+                let id = format!("tray:{key:?}");
+                self.scene.set_opacity(&id, if out { 0.12 } else { 0.3 });
+                let hover = self.hover;
+                self.update_hover(hover);
+            }
             return;
         }
         if !d.active {
@@ -1368,6 +1426,16 @@ impl Dock {
         }
     }
 
+    /// Where dropping a dragged dock tray icon sends it to the overflow: on the chevron, or
+    /// anywhere above the dock.
+    fn drop_hides(&self, pt: POINT) -> bool {
+        let on_chevron = self.items.iter().find(|i| i.kind == Kind::Overflow).is_some_and(|i| {
+            let (l, r) = (self.win.left as f32 + i.l, self.win.left as f32 + i.r);
+            (pt.x as f32) >= l - 4.0 && (pt.x as f32) < r + 4.0 && pt.y >= self.win.top
+        });
+        on_chevron || pt.y < self.win.top
+    }
+
     /// Ends a drag. Returns true if it was a real drag (so the release isn't a click).
     fn end_drag(&mut self) -> bool {
         let Some(d) = self.drag.take() else { return false };
@@ -1376,18 +1444,18 @@ impl Dock {
         }
         if let Some(key) = d.tray {
             crate::ghost::hide();
-            self.scene.set_dim(&d.id, false);
+            self.scene.set_opacity(&d.id, 1.0);
             let mut pt = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut pt);
                 let _ = ReleaseCapture();
             }
-            let on_chevron = self.items.iter().find(|i| i.kind == Kind::Overflow).is_some_and(|i| {
-                let (l, r) = (self.win.left as f32 + i.l, self.win.left as f32 + i.r);
-                (pt.x as f32) >= l - 4.0 && (pt.x as f32) < r + 4.0 && pt.y >= self.win.top
-            });
-            if on_chevron || pt.y < self.win.top {
+            self.tray_out = false;
+            if self.drop_hides(pt) {
                 self.set_promoted(key, false);
+            } else {
+                let hover = self.hover;
+                self.update_hover(hover);
             }
             return true;
         }
@@ -1721,8 +1789,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_HIDE);
                     }
                     with_dock(|d| {
-                        let on_app = d.hover.and_then(|i| d.items.get(i)).is_some_and(|it| matches!(it.kind, Kind::App(_)));
-                        if !crate::preview::cursor_inside() && !on_app {
+                        // Keep it only over the preview itself or an app that has windows.
+                        let on_app_with_windows = d.hover.and_then(|i| d.items.get(i)).is_some_and(|it| match it.kind {
+                            Kind::App(a) => !d.apps[a].windows.is_empty(),
+                            _ => false,
+                        });
+                        if !crate::preview::cursor_inside() && !on_app_with_windows {
                             crate::preview::hide();
                         }
                     });
@@ -1861,7 +1933,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(drag) = d.drag.take() {
                     if drag.active && drag.tray.is_some() {
                         crate::ghost::hide();
-                        d.scene.set_dim(&drag.id, false);
+                        d.scene.set_opacity(&drag.id, 1.0);
+                        d.tray_out = false;
                     } else if drag.active {
                         d.scene.drag_end(&drag.id);
                         if d.apps.get(drag.app).is_some_and(|a| a.pin.is_some()) {

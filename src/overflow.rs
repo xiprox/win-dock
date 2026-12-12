@@ -34,6 +34,9 @@ struct State {
     cells: Vec<(f32, f32, f32, f32)>,
     tips: Vec<String>,
     icons: Vec<Option<HICON>>,
+    keys: Vec<crate::tray::IconKey>,
+    /// Whether the dock is currently showing the dragged icon's drop preview.
+    over_dock: bool,
     tip: SpriteVisual,
     tip_shown: bool,
     hover: Option<usize>,
@@ -102,6 +105,8 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         cells,
         tips: icons.iter().map(|i| i.tip.lines().next().unwrap_or("").trim().to_string()).collect(),
         icons: icons.iter().map(|i| i.hicon).collect(),
+        keys: icons.iter().map(|i| i.key).collect(),
+        over_dock: false,
         tip,
         tip_shown: false,
         hover: None,
@@ -121,7 +126,12 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
-    state.and_then(|s| s.result)
+    let result = state.and_then(|s| s.result);
+    if !result.as_ref().is_some_and(|c| c.to_dock) {
+        // Cancelled (or closed mid-drag): take the drop preview off the dock.
+        crate::dock::drop_hover(None);
+    }
+    result
 }
 
 fn show_tip(s: &mut State, idx: Option<usize>) {
@@ -201,7 +211,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     if s.dragging {
-                        crate::ghost::move_to(cursor());
+                        let pt = cursor();
+                        crate::ghost::move_to(pt);
+                        // Over the dock: it shows the icon, dimmed, where it would land.
+                        let z = s.drop_zone;
+                        let over = pt.x >= z.left && pt.x < z.right && pt.y >= z.top && pt.y < z.bottom;
+                        if over != s.over_dock {
+                            s.over_dock = over;
+                            crate::dock::drop_hover(over.then(|| s.keys[i]));
+                        }
                         return true;
                     }
                 }
@@ -213,8 +231,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if s.tip_shown {
                             // Already showing tooltips: follow the cursor instantly.
                             show_tip(s, c);
-                        } else if c.is_some() {
-                            SetTimer(Some(hwnd), TIMER_TIP, 550, None);
+                        } else if c.is_some() && s.press.is_none() {
+                            SetTimer(Some(hwnd), TIMER_TIP, 1000, None);
                         }
                         if c.is_none() {
                             let _ = KillTimer(Some(hwnd), TIMER_TIP);
@@ -238,14 +256,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_TIP);
                 }
-                let h = s.hover;
-                show_tip(s, h);
+                if s.press.is_none() && !s.dragging {
+                    let h = s.hover;
+                    show_tip(s, h);
+                }
                 true
             }
-            WM_LBUTTONDOWN => {
-                if let Some(i) = cell_at(s, x, y) {
-                    s.press = Some((i, xi, yi));
-                    unsafe { SetCapture(hwnd) };
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                // No tooltip while a button is held (it would sit on top of a drag).
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                }
+                show_tip(s, None);
+                if msg == WM_LBUTTONDOWN {
+                    if let Some(i) = cell_at(s, x, y) {
+                        s.press = Some((i, xi, yi));
+                        unsafe { SetCapture(hwnd) };
+                    }
                 }
                 true
             }
@@ -256,6 +283,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let (true, Some((i, _, _))) = (on_dock, s.press) {
                     s.result = Some(Choice { index: i, mouse: TrayMouse::Left, ctrl: false, to_dock: true });
                     s.done = true;
+                } else if s.over_dock {
+                    s.over_dock = false;
+                    crate::dock::drop_hover(None);
                 }
                 s.dragging = false;
                 s.press = None;
