@@ -858,6 +858,10 @@ thread_local! {
 /// (the overflow watches clicks outside it), so that same click's release must not open it
 /// again; the next click, however quick, does.
 fn reopen_blocked(tag: u8, anchor_x: i32) -> bool {
+    // A --poke isn't a click: nothing to tell apart.
+    if crate::popup::PASSIVE.with(|p| p.get()) {
+        return false;
+    }
     let pressed = LAST_PRESS.get();
     // The overflow's outside-click hook sees the press before the dock's window does, so a
     // close up to 150 ms before the press message still belongs to that press.
@@ -1199,7 +1203,26 @@ impl Dock {
                 return false;
             }
             let cls = class_name(fg);
-            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinDock" | "WinDockMenu" | "WinDockOverflow" | "WinDockMixer" | "WinDockCalendar") {
+            // The desktop, the shell's own invisible full-screen hosts (flyouts, the hidden
+            // taskbar's XAML: measured taking the foreground for a moment), and our windows.
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "XamlExplorerHostIslandWindow"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "NotifyIconOverflowWindow"
+                    | "WinDock"
+                    | "WinDockMenu"
+                    | "WinDockOverflow"
+                    | "WinDockMixer"
+                    | "WinDockCalendar"
+                    | "WinDockStart"
+                    | "WinDockPreview"
+            ) {
                 return false;
             }
             let style = GetWindowLongW(fg, GWL_STYLE) as u32;
@@ -1219,7 +1242,13 @@ impl Dock {
             return;
         }
         self.fullscreen = full;
-        log!("dock: fullscreen app {}", if full { "opened, hiding" } else { "closed, showing" });
+        let fg = unsafe { GetForegroundWindow() };
+        log!(
+            "dock: fullscreen app {} ({} of {})",
+            if full { "opened, hiding" } else { "closed, showing" },
+            class_name(fg),
+            crate::util::process_path(crate::util::window_pid(fg)).and_then(|p| p.rsplit('\\').next().map(String::from)).unwrap_or_default()
+        );
         unsafe {
             let _ = ShowWindow(self.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
             if full {
@@ -2913,6 +2942,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if msg == crate::taskband::WM_APP_TASKBAND_CHANGED {
                     // Thumbnail buttons changed, maybe (play becomes pause).
                     d.refresh_preview();
+                }
+                if msg == tray::WM_APP_TRAY_CHANGED {
+                    // An app removed its icon while the overflow showed it.
+                    crate::overflow::icons_changed();
                 }
             })
             .is_none()
