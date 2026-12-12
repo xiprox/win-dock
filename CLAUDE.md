@@ -17,6 +17,9 @@ settings, the taskbar setting it restores) in `state/`; a release build keeps th
 - The running dock locks `target\debug\win-dock.exe`: `win-dock --quit`, build, start it
   again. `win-dock --restore` brings the taskbar back after a hard kill.
 - `tools\showcase.ps1` retakes `.github/readme/dock.png`, the README's image, from the running dock.
+- Releases are packed with Velopack (`vpk` in `.github/workflows/release.yml`, the same version as
+  the `velopack` crate): an installer and update packages. A debug build isn't installed, so it
+  never checks for updates, and its "Start with Windows" entry is separate from the installed one.
 
 ## Committing
 
