@@ -18,8 +18,6 @@ use crate::tray::{TrayIcon, TrayMouse};
 use crate::util::{get_x_lparam, get_y_lparam};
 
 const TIMER_TIP: usize = 7;
-/// After forwarding a click, close the pop-up if the app hasn't taken focus by then.
-const TIMER_CLOSE: usize = 8;
 
 pub struct Choice {
     pub index: usize,
@@ -37,6 +35,9 @@ struct State {
     tips: Vec<String>,
     icons: Vec<Option<HICON>>,
     keys: Vec<crate::tray::IconKey>,
+    pids: Vec<u32>,
+    /// The app whose icon was right-clicked: clicks in its (menu) windows keep us open.
+    menu_pid: Option<u32>,
     /// Whether the dock is currently showing the dragged icon's drop preview.
     over_dock: bool,
     tip: SpriteVisual,
@@ -49,6 +50,9 @@ struct State {
     done: bool,
     tracking: bool,
     highlight: SpriteVisual,
+    /// After a right-click is forwarded, the app's menu takes focus: losing it then
+    /// doesn't close the pop-up (it stays open behind the menu, as Windows' overflow does).
+    keep_on_deactivate: bool,
 }
 
 thread_local! {
@@ -108,6 +112,8 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         tips: icons.iter().map(|i| i.tip.lines().next().unwrap_or("").trim().to_string()).collect(),
         icons: icons.iter().map(|i| i.hicon).collect(),
         keys: icons.iter().map(|i| i.key).collect(),
+        pids: icons.iter().map(|i| i.pid).collect(),
+        menu_pid: None,
         over_dock: false,
         tip,
         tip_shown: false,
@@ -119,10 +125,22 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         done: false,
         tracking: false,
         highlight,
+        keep_on_deactivate: false,
     };
     let hwnd = state.card.hwnd;
     OVERFLOW.with(|m| *m.borrow_mut() = Some(state));
+    // While open, watch for clicks elsewhere (the pop-up may not be the active window
+    // while an icon's menu is up, so losing focus can't be the only way to notice).
+    let hook = unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(HINSTANCE::from);
+        SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), hinst, 0).ok()
+    };
     popup::modal_loop(|| OVERFLOW.with(|m| m.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
+    if let Some(h) = hook {
+        unsafe {
+            let _ = UnhookWindowsHookEx(h);
+        }
+    }
     let state = OVERFLOW.with(|m| m.borrow_mut().take());
     crate::ghost::hide();
     unsafe {
@@ -165,6 +183,36 @@ fn show_tip(s: &mut State, idx: Option<usize>) {
         let _ = s.tip.SetOpacity(1.0);
         s.tip_shown = true;
     }
+}
+
+/// Low-level mouse hook while the pop-up is open: a button press outside it closes it,
+/// unless it lands on a popup menu (the icon's own menu, opened from here).
+unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let pt = unsafe { (*(lp.0 as *const MSLLHOOKSTRUCT)).pt };
+        OVERFLOW.with(|m| {
+            let Ok(mut guard) = m.try_borrow_mut() else { return };
+            let Some(s) = guard.as_mut() else { return };
+            unsafe {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(s.card.hwnd, &mut r);
+                let inside = pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                if inside {
+                    return;
+                }
+                let under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                // A menu (standard, or drawn by the app whose icon was right-clicked):
+                // leave the overflow open behind it.
+                if crate::util::class_name(under) == "#32768" || s.menu_pid.is_some_and(|p| crate::util::window_pid(under) == p) {
+                    return;
+                }
+                s.done = true;
+                // Wake the modal loop (the click itself goes to another window).
+                let _ = PostMessageW(Some(s.card.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
 fn cell_at(s: &State, x: f32, y: f32) -> Option<usize> {
@@ -318,21 +366,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         s.done = true;
                     }
                     Some(i) => {
-                        // Forward the click while we're still the active window: the app
-                        // takes focus for its menu, and we close when we lose it. Closing
-                        // first made Windows re-activate the previous app just as the menu
-                        // opened, and menus close the moment they lose focus.
+                        // Forward the click while we're still the active window (closing
+                        // first made Windows re-activate the previous app just as the
+                        // icon's menu opened, and menus close the moment they lose focus).
+                        // A right-click keeps the overflow open behind the menu; after a
+                        // left click the app's window or flyout takes over and we close.
                         show_tip(s, None);
+                        s.keep_on_deactivate = mouse == TrayMouse::Right;
+                        s.menu_pid = (mouse == TrayMouse::Right).then_some(s.pids[i]);
                         crate::tray::send_mouse(s.keys[i], mouse, cursor());
-                        unsafe { SetTimer(Some(hwnd), TIMER_CLOSE, 700, None) };
                     }
                     None if !(x >= l && x < r && y >= t && y < b) => s.done = true,
                     None => {}
                 }
-                true
-            }
-            WM_TIMER if wp.0 == TIMER_CLOSE => {
-                s.done = true;
                 true
             }
             WM_KEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_ESCAPE => {
@@ -345,7 +391,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ACTIVATE => {
                 if (wp.0 & 0xffff) as u32 == WA_INACTIVE && !s.card.passive && !s.dragging {
-                    s.done = true;
+                    if s.keep_on_deactivate {
+                        // The icon's menu took focus: stay open behind it (outside clicks
+                        // are caught by the mouse hook).
+                        s.keep_on_deactivate = false;
+                    } else {
+                        s.done = true;
+                    }
                 }
                 false
             }
