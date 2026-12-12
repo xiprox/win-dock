@@ -2,10 +2,11 @@ name: Release
 
 # Every push to main updates release-please's release PR (version bump and changelog, from
 # conventional commits). Merging that PR creates the GitHub release, and the build job then builds
-# win-dock.exe and attaches it to the release.
+# win-dock.exe, packs it with Velopack (an installer, win-dock-win-Setup.exe, and the update packages
+# installed docks download), and attaches all of it to the release.
 #
-# Run it by hand (Actions → Release → Run workflow) for a dry run: it builds win-dock.exe and keeps
-# it as a workflow artifact, without touching any release.
+# Run it by hand (Actions → Release → Run workflow) for a dry run: it builds and packs, and keeps
+# the result as a workflow artifact, without touching any release.
 
 on:
   push:
@@ -15,6 +16,10 @@ on:
 permissions:
   contents: write
   pull-requests: write
+
+env:
+  # The same version as the velopack crate in Cargo.toml.
+  VPK_VERSION: 1.3.39-g8d2844f
 
 jobs:
   release-please:
@@ -44,16 +49,43 @@ jobs:
       # build.rs embeds win-dock.manifest, so the exe starts from Explorer without a console window.
       - run: cargo build --release --locked
 
+      - name: Install vpk
+        shell: bash
+        run: |
+          dotnet tool install -g vpk --version "$VPK_VERSION"
+          echo "$USERPROFILE/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Pack the installer and the update packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir publish
+          cp target/release/win-dock.exe publish/
+          # The previous release, so docks can update with a small delta package.
+          if [ "${{ github.event_name }}" = push ]; then
+            vpk download github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "$GH_TOKEN" || echo "no earlier Velopack release"
+          fi
+          vpk pack --packId win-dock --packVersion "$version" --packDir publish --mainExe win-dock.exe \
+            --packTitle win-dock --packAuthors xiprox --shortcuts StartMenuRoot
+
       - name: Attach to the release
         if: github.event_name == 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ needs.release-please.outputs.tag }}" target/release/win-dock.exe --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          vpk upload github --repoUrl "https://github.com/$GITHUB_REPOSITORY" --token "$GH_TOKEN" \
+            --tag "${{ needs.release-please.outputs.tag }}" --merge --publish
+          # The plain exe too, for running without installing.
+          gh release upload "${{ needs.release-please.outputs.tag }}" target/release/win-dock.exe --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Keep the dry run's build
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: win-dock
-          path: target/release/win-dock.exe
+          path: |
+            Releases/
+            target/release/win-dock.exe

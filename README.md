@@ -43,14 +43,18 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 
 win-dock runs on Windows 11 (x64).
 
-1. Download `win-dock.exe` from the [latest release](https://github.com/xiprox/win-dock/releases/latest).
+1. Download `win-dock-win-Setup.exe` from the [latest release](https://github.com/xiprox/win-dock/releases/latest).
 2. Run it.
    It isn't signed, so the first time, Windows SmartScreen stops it: click "More info", then "Run anyway".
-   The taskbar disappears and the dock takes its place.
+   It installs the dock for your account only, with no admin rights needed, and starts it: the taskbar disappears and the dock takes its place.
 3. To bring the taskbar back, right-click Start or an empty spot on the dock and choose "Quit dock and restore the taskbar".
+   The dock is in Start as win-dock, to start it again.
 
-The dock doesn't start with Windows by itself.
-To start it at login, put a shortcut to `win-dock.exe` in the Startup folder: press Win+R, type `shell:startup`, and press Enter.
+The dock starts with Windows; turn that off with "Start with Windows" in its right-click menu.
+It updates itself: it looks for a new release now and then and downloads it in the background, then applies it the next time it starts, or right away from "Restart to update" in its menu.
+To remove it, uninstall win-dock from Settings > Apps > Installed apps; the taskbar comes back.
+
+The release also has the plain `win-dock.exe`, which runs without installing (no updates, and it doesn't start with Windows unless you turn that on).
 If the dock ever stops without restoring the taskbar, run `win-dock --restore` from a terminal.
 
 ## How it works
@@ -61,8 +65,9 @@ If the dock ever stops without restoring the taskbar, run `win-dock --restore` f
   Apps that started before the dock keep sending badges to explorer's taskbar, so the dock loads a small hook into that explorer thread, which passes them on to the dock while it runs; the same hook catches notification icons sent to explorer while one of Windows' own flyouts is open.
   Apps that ask where the taskbar is, to place a window next to it, get the dock's band.
 - **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
-- **Files**: the dock keeps its log, pins, Start pins, what Start learned, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\win-dock\`.
-  It sends nothing off your machine.
+- **Files**: the dock is installed in `%LOCALAPPDATA%\win-dock\`, and keeps its log, pins, Start pins, what Start learned, settings, and the taskbar setting it restores there too.
+  The only thing it sends off your machine is the update check, which asks GitHub for the latest release.
+- **Installing and updates** go through [Velopack](https://velopack.io).
 
 These flags are for a terminal:
 

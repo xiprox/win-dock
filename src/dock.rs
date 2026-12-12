@@ -210,6 +210,7 @@ enum Cmd {
     Mute,
     ToggleAutohide,
     ToggleLock,
+    ToggleAutostart,
     Quit,
 }
 
@@ -460,6 +461,8 @@ pub fn run(opts: Options) {
         if opts.hide_taskbar {
             install_win_key_hook();
         }
+        // Updates, for an installed copy (install.rs).
+        crate::install::start_checks(hwnd);
         install_hooks();
         SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1059,6 +1062,7 @@ fn run_cmd(hwnd: HWND, cmd: Cmd) {
                 d.settings.save();
             });
         }
+        Cmd::ToggleAutostart => crate::autostart::set(!crate::autostart::is_enabled()),
         Cmd::Pin(entry) => {
             with_dock(|d| {
                 d.pins.push(pins::resolve(&entry));
@@ -2613,12 +2617,20 @@ impl Dock {
     }
 
     fn dock_options(&self) -> Vec<Entry> {
-        vec![
+        let mut v = Vec::new();
+        // A downloaded update: offered first (it's also applied at the next start anyway).
+        if let Some(version) = crate::install::ready_version() {
+            v.push(entry(format!("Restart to update to {version}"), Cmd::Run(crate::install::restart_to_update)));
+            v.push(sep());
+        }
+        v.extend([
             Entry { text: "Auto-hide the dock".into(), cmd: Some(Cmd::ToggleAutohide), checked: self.settings.autohide },
             Entry { text: "Lock the dock size".into(), cmd: Some(Cmd::ToggleLock), checked: self.settings.locked },
+            Entry { text: "Start with Windows".into(), cmd: Some(Cmd::ToggleAutostart), checked: crate::autostart::is_enabled() },
             sep(),
             entry(if self.taskbar.is_some() { "Quit dock and restore the taskbar" } else { "Quit dock" }, Cmd::Quit),
-        ]
+        ]);
+        v
     }
 
     /// Right-click on Start: the taskbar's Win+X menu (the parts worth keeping), then the
@@ -2907,6 +2919,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         crate::preview::WM_APP_PREVIEW_LEFT => {
             unsafe { SetTimer(Some(hwnd), TIMER_PREVIEW_HIDE, 220, None) };
+            return LRESULT(0);
+        }
+        crate::install::WM_APP_UPDATE_READY => {
+            log!("dock: an update is ready; the menus offer it");
             return LRESULT(0);
         }
         crate::start::WM_APP_START_QUERY => {

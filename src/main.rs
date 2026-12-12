@@ -7,11 +7,13 @@
 //!   win-dock --restore       bring the taskbar back after the dock was killed
 
 mod apps;
+mod autostart;
 mod calendar;
 mod dock;
 mod droptarget;
 mod gfx;
 mod ghost;
+mod install;
 mod menu;
 mod mixer;
 mod overflow;
@@ -48,6 +50,11 @@ unsafe extern "system" fn on_console_ctrl(_ctrl: u32) -> BOOL {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    // Velopack first: Setup and the uninstaller run us with hooks to handle (and the process
+    // ends there), and a downloaded update is applied before the dock starts. Not for the
+    // command-line tools (--quit and the like).
+    let cli = args.iter().any(|a| a.starts_with("--") && !a.starts_with("--veloapp"));
+    install::startup(cli);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
