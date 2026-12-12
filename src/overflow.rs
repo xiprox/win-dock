@@ -158,10 +158,11 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     let state = OVERFLOW.with(|m| m.borrow_mut().take());
     crate::tray::set_overflow_rects(Vec::new());
     crate::ghost::hide();
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    let result = state.and_then(|s| s.result);
+    let result = state.and_then(|s| {
+        let r = s.result;
+        popup::dismiss(s.card);
+        r
+    });
     if !result.as_ref().is_some_and(|c| c.to_dock) {
         // Cancelled (or closed mid-drag): take the drop preview off the dock.
         crate::dock::drop_hover(None);

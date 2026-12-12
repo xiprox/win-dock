@@ -55,15 +55,23 @@ pub struct ItemSpec {
     pub key: String,
     pub magnify: bool,
     pub indicator: Indicator,
-    /// An app's overlay badge (ITaskbarList3::SetOverlayIcon): an HICON the taskband owns.
-    pub badge: Option<isize>,
+    pub badge: Option<Badge>,
+}
+
+/// A badge on an item: an app's overlay icon (ITaskbarList3::SetOverlayIcon, an HICON the
+/// taskband owns), top right of the icon; or a count (the clock's unread notifications), an
+/// accent circle right of the content. It pops in, bumps when it changes, and shrinks away.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Badge {
+    Icon(isize),
+    Count(u32),
 }
 
 struct ItemVis {
     slot: ContainerVisual,
     sprite: SpriteVisual,
     badge: SpriteVisual,
-    badge_key: Option<isize>,
+    badge_key: Option<Badge>,
     dot: SpriteVisual,
     dot_geom: CompositionRoundedRectangleGeometry,
     key: String,
@@ -409,28 +417,9 @@ impl Scene {
                 self.apply_content(spec, w, hgt)?;
             }
 
-            // The overlay badge: top-right of the icon, reaching a little past its corner.
-            let badge_changed = {
-                let iv = &self.items[&spec.id];
-                iv.badge_key != spec.badge || iv.size != (w, hgt)
-            };
-            if badge_changed {
-                let bs = (w * 0.45).round().max(12.0);
-                let surf = spec.badge.and_then(|h| self.g.hicon(HICON(h as _), bs));
-                let iv = &self.items[&spec.id];
-                match surf {
-                    Some(s) => {
-                        iv.badge.SetBrush(&s.brush)?;
-                        iv.badge.SetSize(Vector2 { X: bs, Y: bs })?;
-                        iv.badge.SetOffset(Vector3 { X: (w - bs * 0.72).round(), Y: (-bs * 0.28).round(), Z: 0.0 })?;
-                        iv.badge.SetOpacity(1.0)?;
-                    }
-                    None => iv.badge.SetOpacity(0.0)?,
-                }
-            }
+            self.sync_badge(spec, w, hgt)?;
 
             let iv = self.items.get_mut(&spec.id).unwrap();
-            iv.badge_key = spec.badge;
             let size_changed = iv.size != (w, hgt);
             iv.key = spec.key.clone();
             iv.size = (w, hgt);
@@ -510,6 +499,89 @@ impl Scene {
             }
             // Presses (and any scale) happen around the middle of the content.
             sprite.SetCenterPoint(Vector3 { X: sw / 2.0, Y: sh / 2.0, Z: 0.0 })?;
+        }
+        Ok(())
+    }
+
+    /// The accent circle (a pill for two or more digits) with a count, for the clock's badge.
+    fn count_surface(&mut self, n: u32) -> Option<Surface> {
+        let s = self.scale;
+        let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+        let l = self.g.layout(&text, 10.5 * s, true, 0, 100.0)?;
+        let bh = (18.0 * s).round();
+        let bw = (l.w + 10.0 * s).round().max(bh);
+        let accent = crate::mixer::accent();
+        self.g.surface(bw, bh, |dc| {
+            Gfx::fill_round(dc, rect(0.0, 0.0, bw, bh), bh / 2.0, accent);
+            Gfx::draw_layout(dc, &l, ((bw - l.w) / 2.0).round(), ((bh - l.h) / 2.0).round(), Rgba(0.0, 0.0, 0.0, 0.9));
+        })
+    }
+
+    /// Brings an item's badge in line with its spec: it pops in (a little past full size,
+    /// then settles), bumps when its icon or count changes, and shrinks away when it goes.
+    fn sync_badge(&mut self, spec: &ItemSpec, w: f32, hgt: f32) -> Result<()> {
+        let (old, resized) = {
+            let iv = &self.items[&spec.id];
+            (iv.badge_key, iv.size != (w, hgt))
+        };
+        if old == spec.badge && !resized {
+            return Ok(());
+        }
+        let c = self.g.c.clone();
+        let ease = self.g.ease.clone();
+        let placed = match spec.badge {
+            Some(Badge::Icon(h)) => {
+                let bs = (w * 0.45).round().max(12.0);
+                self.g.hicon(HICON(h as _), bs).map(|s| (s, ((w - bs * 0.72).round(), (-bs * 0.28).round())))
+            }
+            Some(Badge::Count(n)) => {
+                // Right of the content, whose surface leaves room for it (Content::Clock).
+                let sprite = self.items[&spec.id].sprite.Size()?;
+                self.count_surface(n).map(|s| {
+                    let pos = ((sprite.X - s.w).round(), ((sprite.Y - s.h) / 2.0).round());
+                    (s, pos)
+                })
+            }
+            None => None,
+        };
+        let iv = self.items.get_mut(&spec.id).unwrap();
+        iv.badge_key = spec.badge;
+        let badge = iv.badge.clone();
+        let scale_to = |frames: &[(f32, f32)], ms: f32| -> Result<()> {
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            for &(t, v) in frames {
+                a.InsertKeyFrameWithEasingFunction(t, Vector3 { X: v, Y: v, Z: 1.0 }, &ease)?;
+            }
+            a.SetDuration(ts(ms))?;
+            badge.StartAnimation(h!("Scale"), &a)
+        };
+        let fade_to = |to: f32, ms: f32| -> Result<()> {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
+            a.SetDuration(ts(ms))?;
+            badge.StartAnimation(h!("Opacity"), &a)
+        };
+        match placed {
+            Some((surf, (x, y))) => {
+                badge.SetBrush(&surf.brush)?;
+                badge.SetSize(Vector2 { X: surf.w, Y: surf.h })?;
+                badge.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+                badge.SetCenterPoint(Vector3 { X: surf.w / 2.0, Y: surf.h / 2.0, Z: 0.0 })?;
+                if old.is_none() {
+                    badge.SetScale(Vector3 { X: 0.4, Y: 0.4, Z: 1.0 })?;
+                    badge.SetOpacity(0.0)?;
+                    scale_to(&[(0.6, 1.15), (1.0, 1.0)], 280.0)?;
+                    fade_to(1.0, 120.0)?;
+                } else if old != spec.badge {
+                    scale_to(&[(0.45, 1.18), (1.0, 1.0)], 230.0)?;
+                    fade_to(1.0, 80.0)?;
+                }
+            }
+            None if old.is_some() => {
+                scale_to(&[(1.0, 0.5)], 160.0)?;
+                fade_to(0.0, 140.0)?;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -598,30 +670,23 @@ impl Scene {
             Content::Clock { time, date, unread } => {
                 let tl = self.g.layout(time, 13.5 * s, true, 0, 400.0);
                 let dl = self.g.layout(date, 11.5 * s, false, 0, 400.0);
-                // Unread notifications: an accent circle with the count, right of the text.
-                let count = match *unread {
-                    0 => None,
-                    n if n > 99 => Some("99+".to_string()),
-                    n => Some(n.to_string()),
+                // With unread notifications, room on the right for the count's badge, which is
+                // its own visual (Badge::Count) so it can pop in and out.
+                let room = match *unread {
+                    0 => 0.0,
+                    n => {
+                        let digits = if n > 99 { 3.0 } else if n > 9 { 2.0 } else { 1.0 };
+                        (8.0 * s).round() + (18.0 * s).round().max((10.0 + 7.0 * digits) * s).round()
+                    }
                 };
-                let cl = count.as_ref().and_then(|c| self.g.layout(c, 10.5 * s, true, 0, 100.0));
-                let accent = crate::mixer::accent();
                 match (tl, dl) {
                     (Some(tl), Some(dl)) => {
                         let text_w = tl.w.max(dl.w) + 2.0;
-                        let bh = (18.0 * s).round();
-                        let bw = cl.as_ref().map(|l| (l.w + 10.0 * s).round().max(bh)).unwrap_or(0.0);
-                        let gap = if cl.is_some() { (8.0 * s).round() } else { 0.0 };
-                        let sw = text_w + gap + bw;
-                        let sh = (tl.h + dl.h).max(bh);
+                        let sw = text_w + room;
+                        let sh = tl.h + dl.h;
                         self.g.surface(sw, sh, |dc| {
                             Gfx::draw_layout(dc, &tl, ((text_w - tl.w) / 2.0).round(), 0.0, Rgba(1.0, 1.0, 1.0, 1.0));
                             Gfx::draw_layout(dc, &dl, ((text_w - dl.w) / 2.0).round(), tl.h, Rgba(1.0, 1.0, 1.0, 0.72));
-                            if let Some(l) = &cl {
-                                let (x, y) = (text_w + gap, ((sh - bh) / 2.0).round());
-                                Gfx::fill_round(dc, rect(x, y, x + bw, y + bh), bh / 2.0, accent);
-                                Gfx::draw_layout(dc, l, (x + (bw - l.w) / 2.0).round(), (y + (bh - l.h) / 2.0).round(), Rgba(0.0, 0.0, 0.0, 0.9));
-                            }
                         })
                     }
                     _ => None,
@@ -694,6 +759,7 @@ impl Scene {
                     } else {
                         self.highlight.StopAnimation(h!("Offset"))?;
                         self.highlight.StopAnimation(h!("Size"))?;
+                        self.highlight.StopAnimation(h!("Opacity"))?;
                         self.highlight.SetOffset(off)?;
                         self.highlight.SetSize(size)?;
                         self.highlight.SetOpacity(1.0)?;
@@ -701,7 +767,9 @@ impl Scene {
                     }
                 }
                 None => {
-                    self.highlight.SetOpacity(0.0)?;
+                    if self.highlight_on {
+                        self.highlight.StartAnimation(h!("Opacity"), &self.scalar(0.0, 100.0)?)?;
+                    }
                     self.highlight_on = false;
                 }
             }
@@ -767,8 +835,8 @@ impl Scene {
         let r = (|| -> Result<bool> {
             let Some(text) = text.filter(|t| !t.is_empty()) else {
                 if self.label_shown {
-                    self.label.StopAnimation(h!("Opacity"))?;
-                    self.label.SetOpacity(0.0)?;
+                    // A quick fade, not a blink (dock.rs hides the window after it).
+                    self.label.StartAnimation(h!("Opacity"), &self.scalar(0.0, 90.0)?)?;
                     self.label_shown = false;
                 }
                 return Ok(false);
@@ -797,6 +865,7 @@ impl Scene {
             // Labels snap to the hovered item; only their first appearance fades, briefly.
             self.label.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
             if !self.label_shown {
+                self.label.StopAnimation(h!("Opacity"))?;
                 self.label.SetOpacity(0.0)?;
                 self.label.StartAnimation(h!("Opacity"), &self.scalar(1.0, 70.0)?)?;
                 self.label_shown = true;

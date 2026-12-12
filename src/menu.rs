@@ -107,14 +107,12 @@ pub fn show(g: &mut Gfx, items: &[MenuItem], anchor: POINT, scale: f32, mon: REC
             let _ = popup::sprite(g, &card.content, ck, (left - ck.w) / 2.0, row.top + (row.bottom - row.top - ck.h) / 2.0);
         }
     }
-    let hwnd = card.hwnd;
     MENU.with(|m| *m.borrow_mut() = Some(State { card, rows, hover: None, result: None, done: false, tracking: false, highlight, inset: px(4.0) }));
     popup::modal_loop(|| MENU.with(|m| m.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
-    let state = MENU.with(|m| m.borrow_mut().take());
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    state.and_then(|s| s.result)
+    let state = MENU.with(|m| m.borrow_mut().take())?;
+    let result = state.result;
+    popup::dismiss(state.card);
+    result
 }
 
 fn set_hover(s: &mut State, idx: Option<usize>) {

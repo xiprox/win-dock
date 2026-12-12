@@ -28,6 +28,8 @@ thread_local! {
 pub struct Card {
     pub hwnd: HWND,
     pub _target: DesktopWindowTarget,
+    /// The card itself (backgrounds and content), which opens and closes as one.
+    pub root: ContainerVisual,
     /// Container for the card's content, in card coordinates (0,0 = card's top-left).
     pub content: ContainerVisual,
     /// Card rectangle in window coordinates (for hit-testing mouse messages).
@@ -100,7 +102,7 @@ pub fn open_stack(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, heights: &[
         y += sh + gap;
     }
     match build(g, hwnd, w, h, &segments, margin, scale) {
-        Ok((target, content)) => {
+        Ok((target, root, content)) => {
             unsafe {
                 if passive {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -111,7 +113,7 @@ pub fn open_stack(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, heights: &[
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
                 }
             }
-            Some(Card { hwnd, _target: target, content, rect: (margin, margin, margin + w, margin + h), passive })
+            Some(Card { hwnd, _target: target, root, content, rect: (margin, margin, margin + w, margin + h), passive })
         }
         Err(e) => {
             crate::log!("popup: build failed: {e}");
@@ -145,7 +147,7 @@ pub fn hit_test(card: &Card, hwnd: HWND, lp: LPARAM) -> LRESULT {
 /// The pop-up's visuals: per segment (its top and height, in a stack `cw` wide and `ch`
 /// tall) a card background, then one content layer over all of them.
 #[allow(clippy::too_many_arguments)]
-fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, segments: &[(f32, f32)], margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual)> {
+fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, segments: &[(f32, f32)], margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual, ContainerVisual)> {
     let c = g.c.clone();
     let (target, root) = g.target(hwnd)?;
     let radius = (8.0 * s).round();
@@ -207,10 +209,53 @@ fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, segments: &[(f32, f32)], mar
     fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
     fade.SetDuration(ts(110.0))?;
     card.StartAnimation(h!("Opacity"), &fade)?;
-    Ok((target, content))
+    Ok((target, card, content))
 }
 
-/// A rounded "hover" pill that snaps to wherever `place` puts it.
+/// Timer id of a closing pop-up's last moment.
+const DISMISS_TIMER: usize = 0xD15;
+
+thread_local! {
+    /// Pop-ups fading out: kept (their compositor target with them) until their timer ends.
+    static CLOSING: std::cell::RefCell<Vec<Card>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Closes a pop-up the way it opened, in reverse and quicker: it fades and sinks a few
+/// pixels, then the window goes. Whatever was chosen in it runs meanwhile.
+pub fn dismiss(card: Card) {
+    let _ = (|| -> Result<()> {
+        let c = card.root.Compositor()?;
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 1.0, Y: 1.0 })?;
+        let fade = c.CreateScalarKeyFrameAnimation()?;
+        fade.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+        fade.SetDuration(ts(110.0))?;
+        card.root.StartAnimation(h!("Opacity"), &fade)?;
+        // From where the card rests (its opening rise may still be under way).
+        let (x, y) = (card.rect.0, card.rect.1);
+        let sink = c.CreateVector3KeyFrameAnimation()?;
+        sink.InsertKeyFrameWithEasingFunction(0.0, Vector3 { X: x, Y: y, Z: 0.0 }, &ease)?;
+        sink.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y + 6.0, Z: 0.0 }, &ease)?;
+        sink.SetDuration(ts(120.0))?;
+        card.root.StartAnimation(h!("Offset"), &sink)
+    })();
+    unsafe {
+        SetTimer(Some(card.hwnd), DISMISS_TIMER, 130, Some(dismissed));
+    }
+    CLOSING.with(|c| c.borrow_mut().push(card));
+}
+
+unsafe extern "system" fn dismissed(hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), id);
+    }
+    CLOSING.with(|c| c.borrow_mut().retain(|card| card.hwnd != hwnd));
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// A rounded "hover" pill that `place` moves around: it fades in quickly, glides from row
+/// to row, and fades out a little slower.
 pub fn highlight(g: &Gfx, parent: &ContainerVisual, s: f32) -> Result<SpriteVisual> {
     let c = &g.c;
     let hl = c.CreateSpriteVisual()?;
@@ -228,13 +273,42 @@ pub fn highlight(g: &Gfx, parent: &ContainerVisual, s: f32) -> Result<SpriteVisu
 
 pub fn place(hl: &SpriteVisual, r: Option<(f32, f32, f32, f32)>) {
     let _ = (|| -> Result<()> {
+        let c = hl.Compositor()?;
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.2, Y: 0.85 }, Vector2 { X: 0.25, Y: 1.0 })?;
+        let fade = |to: f32, ms: f32| -> Result<()> {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
+            a.SetDuration(ts(ms))?;
+            hl.StartAnimation(h!("Opacity"), &a)
+        };
+        // Whether it's showing, kept on the visual itself (its Comment).
+        let shown = hl.Comment()? == "on";
         match r {
             Some((l, t, rr, b)) => {
-                hl.SetOffset(Vector3 { X: l, Y: t, Z: 0.0 })?;
-                hl.SetSize(Vector2 { X: rr - l, Y: b - t })?;
-                hl.SetOpacity(1.0)?;
+                let (off, size) = (Vector3 { X: l, Y: t, Z: 0.0 }, Vector2 { X: rr - l, Y: b - t });
+                if shown {
+                    let a = c.CreateVector3KeyFrameAnimation()?;
+                    a.InsertKeyFrameWithEasingFunction(1.0, off, &ease)?;
+                    a.SetDuration(ts(70.0))?;
+                    hl.StartAnimation(h!("Offset"), &a)?;
+                    let s = c.CreateVector2KeyFrameAnimation()?;
+                    s.InsertKeyFrameWithEasingFunction(1.0, size, &ease)?;
+                    s.SetDuration(ts(70.0))?;
+                    hl.StartAnimation(h!("Size"), &s)?;
+                } else {
+                    hl.StopAnimation(h!("Offset"))?;
+                    hl.StopAnimation(h!("Size"))?;
+                    hl.SetOffset(off)?;
+                    hl.SetSize(size)?;
+                    fade(1.0, 60.0)?;
+                    hl.SetComment(h!("on"))?;
+                }
             }
-            None => hl.SetOpacity(0.0)?,
+            None if shown => {
+                fade(0.0, 100.0)?;
+                hl.SetComment(h!("off"))?;
+            }
+            None => {}
         }
         Ok(())
     })();

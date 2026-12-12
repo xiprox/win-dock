@@ -224,7 +224,6 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     if let Some(r) = make_row(g, &content, Target::Master(master), None, "\u{E767}", y, card_w, accent, knob_surf.as_ref(), badge_surf.as_ref(), s) {
         rows.push(r);
     }
-    let hwnd = card.hwnd;
     let mut state = State { card, g: g.clone(), scale: s, rows, hover_row: None, dragging: None, icon_press: None, done: false };
     for i in 0..state.rows.len() {
         let (v, m) = state.rows[i].target.read();
@@ -232,9 +231,8 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     }
     MIXER.with(|m| *m.borrow_mut() = Some(state));
     popup::modal_loop(|| MIXER.with(|m| m.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
-    MIXER.with(|m| m.borrow_mut().take());
-    unsafe {
-        let _ = DestroyWindow(hwnd);
+    if let Some(state) = MIXER.with(|m| m.borrow_mut().take()) {
+        popup::dismiss(state.card);
     }
 }
 

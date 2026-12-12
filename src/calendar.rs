@@ -214,7 +214,6 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
         }
         return;
     };
-    let hwnd = card.hwnd;
     let mut state = State {
         card,
         g: g.clone(),
@@ -241,11 +240,10 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     draw_month(&mut state, 0);
     CALENDAR.with(|c| *c.borrow_mut() = Some(state));
     popup::modal_loop(|| CALENDAR.with(|c| c.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
-    let state = CALENDAR.with(|c| c.borrow_mut().take());
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    if state.is_some_and(|s| s.open_notifications) {
+    let Some(state) = CALENDAR.with(|c| c.borrow_mut().take()) else { return };
+    let open_notifications = state.open_notifications;
+    popup::dismiss(state.card);
+    if open_notifications {
         crate::status::open_notification_center();
     }
 }

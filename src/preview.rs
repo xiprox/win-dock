@@ -106,9 +106,15 @@ struct State {
     card: (f32, f32, f32, f32),
     /// The window being peeked at (the rest of the desktop faded away), if any.
     peek: Option<HWND>,
+    /// The card, which fades out as a whole, and how far the fade-out has come.
+    card_visual: ContainerVisual,
+    fade_step: Option<u32>,
 }
 
 const TIMER_PEEK: usize = 1;
+/// Steps the thumbnails' fade-out, every 16 ms for 7 steps.
+const TIMER_FADE_OUT: usize = 2;
+const FADE_STEPS: u32 = 7;
 /// How long the cursor rests on a tile before its window is peeked at; from then on the
 /// peek follows the cursor from tile to tile at once.
 const PEEK_DELAY_MS: u32 = 300;
@@ -175,12 +181,13 @@ thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
 }
 
+/// Whether a preview is up (one fading out doesn't count).
 pub fn is_visible() -> bool {
-    PREVIEW.with(|p| p.try_borrow().map(|p| p.is_some()).unwrap_or(true))
+    PREVIEW.with(|p| p.try_borrow().map(|p| p.as_ref().is_some_and(|s| s.fade_step.is_none())).unwrap_or(true))
 }
 
 pub fn current_app() -> Option<String> {
-    PREVIEW.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().map(|s| s.app_id.clone())))
+    PREVIEW.with(|p| p.try_borrow().ok().and_then(|p| p.as_ref().filter(|s| s.fade_step.is_none()).map(|s| s.app_id.clone())))
 }
 
 /// Whether the cursor is on the card (or just around it).
@@ -207,6 +214,7 @@ fn clear(keep: bool) {
         set_peek(&mut s, None);
         unsafe {
             let _ = KillTimer(Some(s.hwnd), TIMER_PEEK);
+            let _ = KillTimer(Some(s.hwnd), TIMER_FADE_OUT);
             for t in &s.tiles {
                 if let Some(th) = t.thumb {
                     let _ = DwmUnregisterThumbnail(th);
@@ -228,8 +236,36 @@ fn clear(keep: bool) {
     });
 }
 
+/// Fades the preview out (the card in 110 ms; DWM's thumbnails, which our compositor can't
+/// animate, in steps on a timer), then drops it. Showing it again meanwhile cancels the fade.
 pub fn hide() {
-    clear(false);
+    let fading = PREVIEW.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let Some(s) = p.as_mut() else { return false };
+        if s.fade_step.is_none() {
+            set_peek(s, None);
+            s.fade_step = Some(0);
+            let _ = (|| -> windows::core::Result<()> {
+                let c = s.card_visual.Compositor()?;
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrame(1.0, 0.0)?;
+                a.SetDuration(crate::gfx::ts(110.0))?;
+                s.card_visual.StartAnimation(windows::core::h!("Opacity"), &a)
+            })();
+            unsafe {
+                SetTimer(Some(s.hwnd), TIMER_FADE_OUT, 16, None);
+            }
+        }
+        true
+    });
+    if !fading {
+        clear(false);
+    }
+}
+
+/// Whether the preview is fading out (it no longer counts as shown).
+fn fading() -> bool {
+    PREVIEW.with(|p| p.try_borrow().map(|p| p.as_ref().is_some_and(|s| s.fade_step.is_some())).unwrap_or(false))
 }
 
 /// The preview window, created on first use.
@@ -298,7 +334,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
         anchor.x,
         wins.iter().map(|w| format!("{:?}{}{}{}", w.hwnd.0, w.title, w.minimized, w.elsewhere)).collect::<Vec<_>>().join(";")
     );
-    if PREVIEW.with(|p| p.borrow().as_ref().map(|s| s.signature == signature).unwrap_or(false)) {
+    if !fading() && PREVIEW.with(|p| p.borrow().as_ref().map(|s| s.signature == signature).unwrap_or(false)) {
         return;
     }
     // Rebuild in place: the window stays up while switching from one app to the next.
@@ -326,7 +362,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
     let cx = (anchor.x as f32 - card_w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - card_w - px(8.0)).round();
     let cy = (anchor.y as f32 - px(6.0) - card_h).round();
 
-    let built = (|| -> windows::core::Result<(Vec<Tile>, SpriteVisual, SpriteVisual)> {
+    let built = (|| -> windows::core::Result<(Vec<Tile>, SpriteVisual, SpriteVisual, ContainerVisual)> {
         let c = g.c.clone();
         let radius = px(8.0);
         let card = c.CreateContainerVisual()?;
@@ -429,10 +465,10 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             None => c.CreateSpriteVisual()?,
         };
         close_glyph.SetOpacity(0.0)?;
-        Ok((tiles, highlight, close_glyph))
+        Ok((tiles, highlight, close_glyph, card))
     })();
 
-    let (tiles, highlight, close_glyph) = match built {
+    let (tiles, highlight, close_glyph, card_visual) = match built {
         Ok(v) => v,
         Err(e) => {
             crate::log!("preview: build failed: {e}");
@@ -470,6 +506,8 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             tracking: false,
             card: (margin, margin, margin + card_w, margin + card_h),
             peek: None,
+            card_visual,
+            fade_step: None,
         })
     });
 }
@@ -521,6 +559,8 @@ enum After {
     None,
     Activate(HWND),
     Close(HWND),
+    /// The fade-out is over.
+    Gone,
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -569,6 +609,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 true
             }
+            WM_TIMER if wp.0 == TIMER_FADE_OUT => {
+                let step = s.fade_step.map(|n| n + 1).unwrap_or(FADE_STEPS);
+                s.fade_step = Some(step);
+                let opacity = (255 * FADE_STEPS.saturating_sub(step) / FADE_STEPS) as u8;
+                for t in &s.tiles {
+                    if let Some(th) = t.thumb {
+                        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity, ..Default::default() };
+                        unsafe {
+                            let _ = DwmUpdateThumbnailProperties(th, &props);
+                        }
+                    }
+                }
+                if step >= FADE_STEPS {
+                    after = After::Gone;
+                }
+                true
+            }
             WM_TIMER if wp.0 == TIMER_PEEK => {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_PEEK);
@@ -588,6 +645,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide();
             crate::winlist::activate(h);
         }
+        After::Gone => clear(false),
         After::Close(h) => {
             PREVIEW.with(|p| {
                 if let Some(s) = p.borrow_mut().as_mut() {

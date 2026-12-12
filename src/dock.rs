@@ -30,7 +30,7 @@ use windows::core::{PCWSTR, w};
 use crate::log;
 use crate::menu::{self, MenuItem};
 use crate::pins::{self, Pin};
-use crate::scene::{Content, Indicator, ItemSpec, Scene};
+use crate::scene::{Badge, Content, Indicator, ItemSpec, Scene};
 use crate::settings::{self, Settings};
 use crate::status::{self, Net};
 use crate::taskbar::{self, TaskbarHider};
@@ -1544,9 +1544,11 @@ impl Dock {
                     Indicator::None,
                 ),
             };
-            // An app's badge: the overlay icon one of its windows set (ITaskbarList3).
+            // Badges: the overlay icon an app's window set (ITaskbarList3), and the clock's
+            // unread notifications.
             let badge = match &it.kind {
-                Kind::App(i) => self.apps[*i].windows.iter().find_map(|w| crate::taskband::overlay(w.hwnd)).map(|h| h.0 as isize),
+                Kind::App(i) => self.apps[*i].windows.iter().find_map(|w| crate::taskband::overlay(w.hwnd)).map(|h| Badge::Icon(h.0 as isize)),
+                Kind::Clock if snap.unread > 0 => Some(Badge::Count(snap.unread)),
                 _ => None,
             };
             specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator, badge });
@@ -1689,8 +1691,8 @@ impl Dock {
             } else if need {
                 let _ = KillTimer(Some(self.hwnd), TIMER_LABEL_HIDE);
             } else if self.overlay_visible {
-                // The label is already gone; drop the window right after.
-                SetTimer(Some(self.hwnd), TIMER_LABEL_HIDE, 30, None);
+                // The label is fading out (90 ms); drop the window once it's gone.
+                SetTimer(Some(self.hwnd), TIMER_LABEL_HIDE, 120, None);
             }
         }
     }
