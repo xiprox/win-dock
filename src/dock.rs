@@ -52,7 +52,10 @@ const TIMER_REBROADCAST: usize = 12;
 const TIMER_INPUT_RETRY: usize = 13;
 const TIMER_RELAYOUT: usize = 14;
 const TIMER_LABEL_HIDE: usize = 15;
+const TIMER_PREVIEW_SHOW: usize = 16;
 const TIMER_PREVIEW_HIDE: usize = 17;
+/// How long the cursor rests on an app before its preview opens.
+const PREVIEW_DELAY_MS: u32 = 350;
 /// Auto-hide: checks every 100 ms whether the revealed dock can slide away.
 const TIMER_AUTOHIDE: usize = 18;
 /// Auto-hide: the slide-out is over, shrink the mouse area to the screen-edge strip.
@@ -654,13 +657,16 @@ fn shell_open(target: &str) {
 thread_local! {
     /// The pop-up that closed last, where it was anchored, and when.
     static LAST_CLOSED: Cell<Option<(u8, i32, std::time::Instant)>> = const { Cell::new(None) };
+    /// When the last mouse button went down on the dock (a double-click's second press too).
+    static LAST_PRESS: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Clicking a pop-up's own icon closes it. Some pop-ups close as the button goes down
-/// (the overflow watches clicks outside it), so the same click's release must not open
-/// it again.
+/// (the overflow watches clicks outside it), so that same click's release must not open it
+/// again; the next click, however quick, does.
 fn reopen_blocked(tag: u8, anchor_x: i32) -> bool {
-    LAST_CLOSED.get().is_some_and(|(t, x, at)| t == tag && x == anchor_x && at.elapsed().as_millis() < 450)
+    let pressed = LAST_PRESS.get();
+    LAST_CLOSED.get().is_some_and(|(t, x, at)| t == tag && x == anchor_x && pressed.is_some_and(|p| at >= p))
 }
 
 fn note_closed(tag: u8, anchor_x: i32) {
@@ -1628,9 +1634,10 @@ impl Dock {
         self.scene.set_scales(&scales);
         // Start never moves: it only brightens.
         self.scene.set_bright("start", hovered == Some(Kind::Start));
-        // Window previews: instantly on an app with windows, and instantly switching from
-        // app to app. Gone at once on another dock item; off the dock after a short grace
-        // period, so the cursor can travel up into the preview.
+        // Window previews: after resting on an app with windows for a moment (passing over
+        // the dock, say on the way to auto-hide it, never opens one), then instantly from app
+        // to app. Gone at once on another dock item; off the dock after a short grace period,
+        // so the cursor can travel up into the preview.
         let app_with_windows = match hovered {
             Some(Kind::App(i)) if !self.apps[i].windows.is_empty() && self.drag.is_none() && self.resize.is_none() && !menu::is_open() => Some(i),
             _ => None,
@@ -1643,13 +1650,16 @@ impl Dock {
             match app_with_windows {
                 Some(i) => {
                     let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE);
-                    if changed || crate::preview::is_visible() {
+                    if crate::preview::is_visible() {
                         if let Some(item) = idx {
                             self.show_preview(i, item);
                         }
+                    } else if changed {
+                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, PREVIEW_DELAY_MS, None);
                     }
                 }
                 None if changed => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
                     if crate::preview::is_visible() {
                         if idx.is_some() {
                             crate::preview::hide();
@@ -1661,8 +1671,6 @@ impl Dock {
                 None => {}
             }
         }
-        // The preview shows titles itself; no label on top of it.
-        let label = if app_with_windows.is_some() && crate::preview::is_visible() { None } else { label };
         let (cx, hl) = match idx.and_then(|i| self.items.get(i)) {
             Some(it) => {
                 let hl = match it.kind {
@@ -1704,12 +1712,12 @@ impl Dock {
             .iter()
             .map(|w| crate::preview::WinTile { hwnd: w.hwnd, title: w.title.clone(), minimized: w.minimized, elsewhere: w.other_desktop })
             .collect();
-        let anchor = self.screen_anchor(item);
+        // Above the hover label, which stays where it is (scene.rs puts it at the bottom of
+        // the label band).
+        let mut anchor = self.screen_anchor(item);
+        anchor.y = self.win.top - self.s(LABEL_BAND) as i32 + self.s(12.0) as i32;
         let (id, name) = (a.id.clone(), a.name.clone());
         crate::preview::show(&mut self.scene.g, self.hwnd, &id, &name, &tiles, anchor, self.scale, self.mon);
-        // The label would sit right where the preview is.
-        let band_w = (self.win.right - self.win.left) as f32;
-        self.scene.set_label(None, 0.0, band_w);
     }
 
     /// Keeps an open preview in step with the app's windows (closed, opened, retitled).
@@ -1741,7 +1749,7 @@ impl Dock {
             .filter(|i| matches!(i.kind, Kind::Tray(_)))
             .fold((f32::MAX, f32::MIN), |(t, b), i| (t.min(i.t), b.max(i.b)));
         let ty = if tray_t < tray_b { y.clamp(tray_t, tray_b - 0.5) } else { y };
-        self.items.iter().position(|it| match it.kind {
+        let direct = self.items.iter().position(|it| match it.kind {
             Kind::Tray(_) => x >= it.l && x < it.r && ty >= it.t && ty < it.b,
             Kind::Sep => false,
             // Start owns everything from the bar's left edge.
@@ -1749,7 +1757,29 @@ impl Dock {
             // App icons own half the gap on each side, and the full bar height.
             Kind::App(_) => x >= it.l - half_gap && x < it.r + half_gap,
             _ => x >= it.l && x < it.r,
-        })
+        });
+        if direct.is_some() {
+            return direct;
+        }
+        // Between the tray icons, the chevron, network, volume and the clock there are small
+        // gaps; they belong to the nearest item, so the hover pill glides across instead of
+        // blinking off and on (and the clock's right end reaches the bar's edge).
+        let status = |k: &Kind| matches!(k, Kind::Tray(_) | Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock);
+        let first = self.items.iter().filter(|it| status(&it.kind)).map(|it| it.l).fold(f32::MAX, f32::min);
+        if x < first {
+            return None;
+        }
+        let dist = |it: &Item| {
+            let dx = (it.l - x).max(x - it.r).max(0.0);
+            let dy = if matches!(it.kind, Kind::Tray(_)) { (it.t - ty).max(ty - it.b).max(0.0) } else { 0.0 };
+            dx + dy
+        };
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| status(&it.kind))
+            .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))
+            .map(|(i, _)| i)
     }
 
     fn screen_anchor(&self, idx: usize) -> POINT {
@@ -1845,6 +1875,10 @@ impl Dock {
     fn on_press(&mut self, x: i32, y: i32, left: bool) {
         self.release();
         crate::preview::hide();
+        // A click before the preview's moment is up: no preview after it either.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
+        }
         if left && self.on_resize_grip(x, y) {
             let mut pt = POINT::default();
             unsafe {
@@ -2366,6 +2400,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
+                TIMER_PREVIEW_SHOW => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SHOW);
+                    }
+                    with_dock(|d| {
+                        let Some(idx) = d.hover else { return };
+                        if let Some(Kind::App(i)) = d.items.get(idx).map(|it| it.kind.clone()) {
+                            if !d.apps[i].windows.is_empty() && d.drag.is_none() && d.resize.is_none() && !menu::is_open() {
+                                d.show_preview(i, idx);
+                            }
+                        }
+                    });
+                }
                 TIMER_AUTOHIDE => {
                     with_dock(|d| d.on_autohide_tick());
                 }
@@ -2505,6 +2552,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_LBUTTONDBLCLK => {
+            if msg == WM_LBUTTONDBLCLK {
+                // A quick second click comes as a double-click instead of a press.
+                LAST_PRESS.set(Some(std::time::Instant::now()));
+            }
             // The dock never takes activation, so an open menu doesn't notice clicks here.
             if menu::is_open() {
                 menu::close();
@@ -2535,6 +2586,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            LAST_PRESS.set(Some(std::time::Instant::now()));
             if !menu::is_open() {
                 with_dock(|d| d.on_press(get_x_lparam(lp.0), get_y_lparam(lp.0), msg == WM_LBUTTONDOWN));
             }

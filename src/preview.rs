@@ -109,12 +109,17 @@ struct State {
     /// The card, which fades out as a whole, and how far the fade-out has come.
     card_visual: ContainerVisual,
     fade_step: Option<u32>,
+    /// How far the thumbnails' fade-in has come (None once they're fully shown).
+    fade_in_step: Option<u32>,
 }
 
 const TIMER_PEEK: usize = 1;
 /// Steps the thumbnails' fade-out, every 16 ms for 7 steps.
 const TIMER_FADE_OUT: usize = 2;
 const FADE_STEPS: u32 = 7;
+/// Steps the thumbnails' fade-in alongside the card's (16 ms each).
+const TIMER_FADE_IN: usize = 3;
+const FADE_IN_STEPS: u32 = 6;
 /// How long the cursor rests on a tile before its window is peeked at; from then on the
 /// peek follows the cursor from tile to tile at once.
 const PEEK_DELAY_MS: u32 = 300;
@@ -215,6 +220,7 @@ fn clear(keep: bool) {
         unsafe {
             let _ = KillTimer(Some(s.hwnd), TIMER_PEEK);
             let _ = KillTimer(Some(s.hwnd), TIMER_FADE_OUT);
+            let _ = KillTimer(Some(s.hwnd), TIMER_FADE_IN);
             for t in &s.tiles {
                 if let Some(th) = t.thumb {
                     let _ = DwmUnregisterThumbnail(th);
@@ -338,6 +344,8 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
         return;
     }
     // Rebuild in place: the window stays up while switching from one app to the next.
+    // A fresh preview fades and rises in; going from one app's preview to the next is instant.
+    let fresh = !is_visible();
     clear(true);
     let Some((hwnd, root)) = host(g) else { return };
     let s = scale;
@@ -429,7 +437,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
                             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
                             rcDestination: dest,
                             rcSource: p.source,
-                            opacity: 255,
+                            opacity: if fresh { 0 } else { 255 },
                             fVisible: BOOL(1),
                             fSourceClientAreaOnly: BOOL(0),
                         };
@@ -465,6 +473,18 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             None => c.CreateSpriteVisual()?,
         };
         close_glyph.SetOpacity(0.0)?;
+        if fresh {
+            card.SetOpacity(0.0)?;
+            card.SetOffset(Vector3 { X: margin, Y: margin + px(6.0), Z: 0.0 })?;
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
+            fade.SetDuration(crate::gfx::ts(110.0))?;
+            card.StartAnimation(windows::core::h!("Opacity"), &fade)?;
+            let rise = c.CreateVector3KeyFrameAnimation()?;
+            rise.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: margin, Y: margin, Z: 0.0 }, &g.ease)?;
+            rise.SetDuration(crate::gfx::ts(160.0))?;
+            card.StartAnimation(windows::core::h!("Offset"), &rise)?;
+        }
         Ok((tiles, highlight, close_glyph, card))
     })();
 
@@ -491,6 +511,9 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             (card_h + margin * 2.0) as i32,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        if fresh {
+            SetTimer(Some(hwnd), TIMER_FADE_IN, 16, None);
+        }
     }
     PREVIEW.with(|p| {
         *p.borrow_mut() = Some(State {
@@ -508,6 +531,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, wins: &[Win
             peek: None,
             card_visual,
             fade_step: None,
+            fade_in_step: fresh.then_some(0),
         })
     });
 }
@@ -606,6 +630,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 update_hover(s, x, y, margin);
                 if let Some(i) = s.hover {
                     after = After::Close(s.tiles[i].hwnd);
+                }
+                true
+            }
+            WM_TIMER if wp.0 == TIMER_FADE_IN => {
+                let step = s.fade_in_step.map(|n| n + 1).unwrap_or(FADE_IN_STEPS).min(FADE_IN_STEPS);
+                let opacity = (255 * step / FADE_IN_STEPS) as u8;
+                for t in &s.tiles {
+                    if let Some(th) = t.thumb {
+                        let props = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity, ..Default::default() };
+                        unsafe {
+                            let _ = DwmUpdateThumbnailProperties(th, &props);
+                        }
+                    }
+                }
+                if step >= FADE_IN_STEPS {
+                    s.fade_in_step = None;
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_FADE_IN);
+                    }
+                } else {
+                    s.fade_in_step = Some(step);
                 }
                 true
             }
