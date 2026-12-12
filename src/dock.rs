@@ -54,8 +54,14 @@ const TIMER_RELAYOUT: usize = 14;
 const TIMER_LABEL_HIDE: usize = 15;
 const TIMER_PREVIEW_SHOW: usize = 16;
 const TIMER_PREVIEW_HIDE: usize = 17;
-/// How long the cursor rests on an app before its preview opens.
+/// Previews open on hover intent: once the cursor settles on an app (stays within a few
+/// pixels for PREVIEW_SETTLE_MS), so a deliberate stop opens one almost at once while passing
+/// over never does; after PREVIEW_DELAY_MS on the same app in any case. In the strip below the
+/// icons, where the cursor sits pinned after a fling to the screen edge (to reveal an
+/// auto-hidden dock), only the longer delay counts.
 const PREVIEW_DELAY_MS: u32 = 350;
+const PREVIEW_SETTLE_MS: u32 = 80;
+const TIMER_PREVIEW_SETTLE: usize = 23;
 /// Auto-hide: checks every 100 ms whether the revealed dock can slide away.
 const TIMER_AUTOHIDE: usize = 18;
 /// Auto-hide: the slide-out is over, shrink the mouse area to the screen-edge strip.
@@ -259,6 +265,10 @@ struct Dock {
     pid_exe: HashMap<u32, Option<String>>,
     /// The app (index) the preview logic last saw hovered, to act on transitions only.
     preview_hover: Option<usize>,
+    /// Where the cursor last moved noticeably, for hover intent (PREVIEW_SETTLE_MS).
+    settle_pt: (i32, i32),
+    /// A click on the hovered app: no preview for it until the cursor moves to another item.
+    preview_blocked: bool,
     /// An overflow icon being dragged over the dock: shown dimmed where it would land.
     tray_drop: Option<IconKey>,
     /// A dock tray icon being dragged to where a drop would send it to the overflow.
@@ -373,6 +383,8 @@ pub fn run(opts: Options) {
             recover_attempts: HashMap::new(),
             pid_exe: HashMap::new(),
             preview_hover: None,
+            settle_pt: (i32::MIN, i32::MIN),
+            preview_blocked: false,
             tray_drop: None,
             tray_out: false,
             flashing: HashSet::new(),
@@ -1658,11 +1670,14 @@ impl Dock {
                             self.show_preview(i, item);
                         }
                     } else if changed {
+                        // The longest wait; on_mouse_move starts the settle timer.
                         SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, PREVIEW_DELAY_MS, None);
+                        self.settle_pt = (i32::MIN, i32::MIN);
                     }
                 }
                 None if changed => {
                     let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SETTLE);
                     if crate::preview::is_visible() {
                         if idx.is_some() {
                             crate::preview::hide();
@@ -1804,6 +1819,28 @@ impl Dock {
         POINT { x: self.win.left + ((it.l + it.r) / 2.0) as i32, y: self.win.top - 4 }
     }
 
+    /// Hover intent: while the cursor is on an app with windows (and no preview is up), each
+    /// noticeable move pushes the preview back by PREVIEW_SETTLE_MS, so it opens once the
+    /// cursor has settled. Not in the strip below the icons (see PREVIEW_DELAY_MS).
+    fn settle_check(&mut self, x: i32, y: i32) {
+        if self.preview_hover.is_none() || self.preview_blocked || crate::preview::is_visible() {
+            return;
+        }
+        let (dx, dy) = (x.saturating_sub(self.settle_pt.0), y.saturating_sub(self.settle_pt.1));
+        if dx.saturating_abs().saturating_add(dy.saturating_abs()) <= self.s(4.0) as i32 {
+            return;
+        }
+        self.settle_pt = (x, y);
+        let edge_strip = y as f32 >= self.s(self.bar_h());
+        unsafe {
+            if edge_strip {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SETTLE);
+            } else {
+                SetTimer(Some(self.hwnd), TIMER_PREVIEW_SETTLE, PREVIEW_SETTLE_MS, None);
+            }
+        }
+    }
+
     fn on_mouse_move(&mut self, x: i32, y: i32) -> Action {
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -1817,11 +1854,16 @@ impl Dock {
         let on_app = matches!(h.map(|i| &self.items[i].kind), Some(Kind::App(_)));
         let light_y = self.s(PAD_TOP + self.icon() / 2.0);
         self.scene.set_light(on_app.then(|| (x as f32, light_y)));
-        if h == self.hover {
+        let changed = h != self.hover;
+        if changed {
+            self.hover = h;
+            self.preview_blocked = false;
+            self.update_hover(h);
+        }
+        self.settle_check(x, y);
+        if !changed {
             return Action::None;
         }
-        self.hover = h;
-        self.update_hover(h);
         if let Some(Kind::Tray(k)) = h.map(|i| self.items[i].kind.clone()) {
             let mut pt = POINT::default();
             unsafe {
@@ -1892,9 +1934,12 @@ impl Dock {
     fn on_press(&mut self, x: i32, y: i32, left: bool) {
         self.release();
         crate::preview::hide();
-        // A click before the preview's moment is up: no preview after it either.
+        // A click before the preview's moment is up: no preview after it either, until the
+        // cursor moves on to another item.
+        self.preview_blocked = true;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SETTLE);
         }
         if left && self.on_resize_grip(x, y) {
             let mut pt = POINT::default();
@@ -2417,9 +2462,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
-                TIMER_PREVIEW_SHOW => {
+                TIMER_PREVIEW_SHOW | TIMER_PREVIEW_SETTLE => {
+                    // Settled on the app, or rested on it long enough: whichever comes first.
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SHOW);
+                        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SETTLE);
                     }
                     with_dock(|d| {
                         let Some(idx) = d.hover else { return };
