@@ -51,6 +51,9 @@ pub enum Content {
 pub const SEARCH_TEXT_X: f32 = 42.0;
 pub const SEARCH_TEXT_SIZE: f32 = 14.0;
 
+/// How long the bar takes to become Start's search bar, or the dock again.
+const SWIFT_MS: f32 = 200.0;
+
 pub struct ItemSpec {
     /// Stable identity across layouts (the same app keeps its visual and glides).
     pub id: String,
@@ -114,6 +117,9 @@ pub struct Scene {
     hidden: bool,
     /// Layout changes apply at once instead of gliding (while the dock is being resized).
     pub instant: bool,
+    /// The next sync is the dock turning into Start's search bar or back: quicker, with the
+    /// bar and the items moving in step.
+    pub swift: bool,
     bar_geom: CompositionRoundedRectangleGeometry,
     border_geom: CompositionRoundedRectangleGeometry,
     edge: CompositionLinearGradientBrush,
@@ -211,6 +217,9 @@ impl Scene {
         kids.InsertAtTop(&tint)?;
         kids.InsertAtTop(&highlight)?;
         kids.InsertAtTop(&items_root)?;
+        // Items show only inside the bar: when it narrows (Start opening) or widens, its
+        // edges cover and uncover them instead of icons fading outside it.
+        items_root.SetClip(&c.CreateGeometricClipWithGeometry(&bar_geom)?)?;
         let caret = c.CreateSpriteVisual()?;
         caret.SetBrush(&c.CreateColorBrushWithColor(Rgba(1.0, 1.0, 1.0, 0.95).ui())?)?;
         caret.SetOpacity(0.0)?;
@@ -286,6 +295,7 @@ impl Scene {
             slide,
             hidden: false,
             instant: false,
+            swift: false,
             bar_geom,
             border_geom,
             edge,
@@ -445,11 +455,13 @@ impl Scene {
             }
             self.bar_known = true;
         } else {
-            self.bar_geom.StartAnimation(h!("Offset"), &self.vec2(off, 260.0)?)?;
-            self.bar_geom.StartAnimation(h!("Size"), &self.vec2(size, 260.0)?)?;
-            self.border_geom.StartAnimation(h!("Offset"), &self.vec2(b_off, 260.0)?)?;
-            self.border_geom.StartAnimation(h!("Size"), &self.vec2(b_size, 260.0)?)?;
+            let ms = if self.swift { SWIFT_MS } else { 260.0 };
+            self.bar_geom.StartAnimation(h!("Offset"), &self.vec2(off, ms)?)?;
+            self.bar_geom.StartAnimation(h!("Size"), &self.vec2(size, ms)?)?;
+            self.border_geom.StartAnimation(h!("Offset"), &self.vec2(b_off, ms)?)?;
+            self.border_geom.StartAnimation(h!("Size"), &self.vec2(b_size, ms)?)?;
         }
+        let swift = std::mem::replace(&mut self.swift, false);
 
         let mut seen = HashSet::new();
         for spec in specs {
@@ -494,7 +506,7 @@ impl Scene {
                 self.items_root.Children()?.InsertAtTop(&slot)?;
                 // Placed first, then made "glidey", so it doesn't fly in from the corner.
                 slot.SetImplicitAnimations(&self.implicit)?;
-                slot.StartAnimation(h!("Opacity"), &self.scalar(1.0, 220.0)?)?;
+                slot.StartAnimation(h!("Opacity"), &self.scalar(1.0, if swift { 180.0 } else { 220.0 })?)?;
                 self.items.insert(
                     spec.id.clone(),
                     ItemVis {
@@ -521,7 +533,13 @@ impl Scene {
             {
                 let slot = &self.items[&spec.id].slot;
                 let to = Vector3 { X: spec.l, Y: spec.t, Z: 0.0 };
-                if self.instant {
+                if swift {
+                    // In step with the bar: same length, same curve.
+                    let a = c.CreateVector3KeyFrameAnimation()?;
+                    a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
+                    a.SetDuration(ts(SWIFT_MS))?;
+                    slot.StartAnimation(h!("Offset"), &a)?;
+                } else if self.instant {
                     // No glide: the slot follows the resize drag exactly.
                     slot.SetImplicitAnimations(None::<&ImplicitAnimationCollection>)?;
                     slot.StopAnimation(h!("Offset"))?;
@@ -587,7 +605,7 @@ impl Scene {
                     let _ = self.ambient.Targets()?.Remove(&iv.sprite);
                     let _ = self.light.Targets()?.Remove(&iv.sprite);
                 }
-                iv.slot.StartAnimation(h!("Opacity"), &self.scalar(0.0, 160.0)?)?;
+                iv.slot.StartAnimation(h!("Opacity"), &self.scalar(0.0, if swift { 110.0 } else { 160.0 })?)?;
                 self.dying.push((iv.slot, Instant::now()));
             }
         }

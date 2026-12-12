@@ -46,6 +46,9 @@ pub const WM_APP_START_KEY: u32 = WM_APP + 9;
 /// The bar's width while it's a search bar, and the box's (logical pixels).
 pub const WIDTH: f32 = 640.0;
 const PAD: f32 = 12.0;
+/// The title row ("Pinned", "All apps") and the row at the bottom (All apps, Back).
+const HEADER_H: f32 = 32.0;
+const FOOTER_H: f32 = 44.0;
 const COLS: usize = 6;
 const PIN_ROWS_MAX: usize = 4;
 const CELL_H: f32 = 88.0;
@@ -114,15 +117,20 @@ struct State {
     view: View,
     /// The matches for `query`: indices into `apps`, best first.
     results: Vec<usize>,
+    /// The keyboard's pick (Enter opens it); the first match while searching.
     sel: Option<Spot>,
+    /// What the mouse is on, and where it is (card coordinates). The highlight shows this,
+    /// else `sel`; typing hides it until the mouse moves again.
+    hover: Option<Spot>,
+    mouse: Option<(f32, f32)>,
+    mouse_quiet: bool,
+    tracking: bool,
     /// The first list row shown.
     scroll: usize,
     layer: Option<ContainerVisual>,
     highlight: SpriteVisual,
     /// Where each pickable thing was drawn, in card coordinates.
     spots: Vec<(Spot, (f32, f32, f32, f32))>,
-    icons: HashMap<(String, u32), Option<Surface>>,
-    texts: HashMap<(String, u32, u32, u32), Option<Surface>>,
     /// Opened once the box is gone: the target, and whether elevated.
     launch: Option<(String, bool)>,
     /// "Pin to dock" picks, for the dock to add when the box closes.
@@ -141,6 +149,10 @@ thread_local! {
     /// Loaded once and kept: a correction ("not that one") spans two openings of Start.
     static LEARNED: RefCell<Option<Learned>> = const { RefCell::new(None) };
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    /// Drawn icons and text, kept between openings: drawing them is most of what opening
+    /// costs.
+    static ICONS: RefCell<HashMap<(String, u32), Option<Surface>>> = RefCell::new(HashMap::new());
+    static TEXTS: RefCell<HashMap<(String, u32, u32, u32), Option<Surface>>> = RefCell::new(HashMap::new());
 }
 
 fn pins_file() -> PathBuf {
@@ -190,23 +202,6 @@ pub fn close() {
 /// What's typed, and whether it's all selected (empty while closed).
 pub fn field() -> (String, bool) {
     START.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|s| (s.query.clone(), s.selected)))).unwrap_or_default()
-}
-
-/// The All apps button: every app in the box, or back to the pins. Searching, it shows every
-/// app in place of the matches.
-pub fn toggle_all_apps() {
-    START.with(|c| {
-        let Ok(mut c) = c.try_borrow_mut() else { return };
-        let Some(s) = c.as_mut() else { return };
-        if s.typed() {
-            s.query.clear();
-            s.selected = false;
-            s.view = View::AllApps;
-        } else {
-            s.view = if s.view == View::AllApps { View::Pins } else { View::AllApps };
-        }
-        query_changed(s);
-    });
 }
 
 /// The app list was read again.
@@ -455,18 +450,28 @@ fn fit_height(s: &mut State) {
     }
 }
 
+/// The box's height for `pins` Start pins (with nothing typed): the empty state, or the
+/// title, the grid and the All apps row.
+fn pins_h(pins: usize, s: f32) -> f32 {
+    let px = |v: f32| (v * s).round();
+    if pins == 0 { px(EMPTY_H) } else { px(PAD) + px(HEADER_H) + pins.div_ceil(COLS).min(PIN_ROWS_MAX) as f32 * px(CELL_H) + px(FOOTER_H) }
+}
+
+/// Every app: the title, up to ROWS_MAX rows, and the Back row.
+fn all_apps_h(apps: usize, s: f32) -> f32 {
+    let px = |v: f32| (v * s).round();
+    px(PAD) + px(HEADER_H) + apps.clamp(1, ROWS_MAX) as f32 * px(ROW_H) + px(FOOTER_H)
+}
+
 /// The height the box wants for what it shows.
 fn target_h(s: &State) -> f32 {
-    let pad = s.px(PAD);
     if s.typed() {
         // One row for "No apps match" when nothing does.
-        pad * 2.0 + s.results.len().clamp(1, ROWS_MAX) as f32 * s.px(ROW_H)
+        s.px(PAD) * 2.0 + s.results.len().clamp(1, ROWS_MAX) as f32 * s.px(ROW_H)
     } else if s.view == View::AllApps {
-        pad * 2.0 + s.apps.len().clamp(1, ROWS_MAX) as f32 * s.px(ROW_H)
-    } else if s.pins.is_empty() {
-        s.px(EMPTY_H)
+        all_apps_h(s.apps.len(), s.s)
     } else {
-        pad * 2.0 + s.pins.len().div_ceil(COLS).min(PIN_ROWS_MAX) as f32 * s.px(CELL_H)
+        pins_h(s.pins.len(), s.s)
     }
 }
 
@@ -480,14 +485,14 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
     let s = scale;
     let px = |v: f32| (v * s).round();
     let w = (bar.right - bar.left) as f32;
-    let max_h = (px(PAD) * 2.0 + px(ROW_H) * ROWS_MAX as f32).max(px(PAD) * 2.0 + px(CELL_H) * PIN_ROWS_MAX as f32).max(px(EMPTY_H));
+    let max_h = all_apps_h(ROWS_MAX, s).max(pins_h(COLS * PIN_ROWS_MAX, s)).max(px(PAD) * 2.0 + px(ROW_H) * ROWS_MAX as f32);
     let anchor = POINT { x: (bar.left + bar.right) / 2, y: bar.top - px(8.0) as i32 };
-    crate::log!("start: open{}", if by_key { " (Windows key)" } else { "" });
+    let started = std::time::Instant::now();
     // Picks up apps installed since the last look; the list read earlier shows meanwhile.
     crate::apps::refresh(notify, WM_APP_APPS);
     let pins = load_pins();
     // Opens at the height of what it shows first.
-    let h0 = if pins.is_empty() { px(EMPTY_H) } else { px(PAD) * 2.0 + pins.len().div_ceil(COLS).min(PIN_ROWS_MAX) as f32 * px(CELL_H) };
+    let h0 = pins_h(pins.len(), s);
     let Some((card, frame, margin)) = open_card(g, w, max_h, h0, anchor, s, mon) else { return Vec::new() };
     let Ok(highlight) = popup::highlight(g, &frame.content, s) else {
         unsafe {
@@ -514,12 +519,14 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
         view: View::Pins,
         results: Vec::new(),
         sel: None,
+        hover: None,
+        mouse: None,
+        mouse_quiet: false,
+        tracking: false,
         scroll: 0,
         layer: None,
         highlight,
         spots: Vec::new(),
-        icons: HashMap::new(),
-        texts: HashMap::new(),
         launch: None,
         dock_pins: Vec::new(),
         menu_open: false,
@@ -530,6 +537,7 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
     refilter(&mut state);
     draw(&mut state);
     START.with(|c| *c.borrow_mut() = Some(state));
+    crate::log!("start: open{} in {} ms", if by_key { " (Windows key)" } else { "" }, started.elapsed().as_millis());
     popup::modal_loop(|| START.with(|c| c.try_borrow().map(|c| c.as_ref().map(|s| s.done).unwrap_or(true)).unwrap_or(false)));
     let Some(state) = START.with(|c| c.borrow_mut().take()) else { return Vec::new() };
     let State { card, launch, dock_pins, .. } = state;
@@ -559,26 +567,31 @@ impl State {
     }
 
     fn text_in(&mut self, t: &str, size: f32, bold: bool, font: u8, max_w: f32, alpha: f32) -> Option<Surface> {
-        let key = (t.to_string(), (size * 10.0) as u32 + if bold { 100_000 } else { 0 } + font as u32 * 1_000_000, max_w as u32, (alpha * 100.0) as u32);
-        if let Some(v) = self.texts.get(&key) {
-            return v.clone();
+        let key = (t.to_string(), (size * self.s * 10.0) as u32 + if bold { 100_000 } else { 0 } + font as u32 * 1_000_000, max_w as u32, (alpha * 100.0) as u32);
+        if let Some(v) = TEXTS.with(|c| c.borrow().get(&key).cloned()) {
+            return v;
         }
         let l = self.g.layout(t, size * self.s, bold, font, max_w.max(1.0));
         let surf = l.and_then(|l| self.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, alpha))));
-        if self.texts.len() > 800 {
-            self.texts.clear();
-        }
-        self.texts.insert(key, surf.clone());
+        TEXTS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 1500 {
+                c.clear();
+            }
+            c.insert(key, surf.clone());
+        });
         surf
     }
 
     fn icon(&mut self, id: &str, px: f32) -> Option<Surface> {
         let key = (id.to_string(), px as u32);
-        if let Some(v) = self.icons.get(&key) {
-            return v.clone();
+        if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
+            return v;
         }
         let surf = self.g.shell_icon(&format!("shell:AppsFolder\\{id}"), px);
-        self.icons.insert(key, surf.clone());
+        ICONS.with(|c| {
+            c.borrow_mut().insert(key, surf.clone());
+        });
         surf
     }
 
@@ -629,6 +642,11 @@ impl State {
         self.docked.iter().any(|d| *d == id || *d == launch)
     }
 
+    /// The height the box is growing or shrinking to.
+    fn cur_target_h(&self) -> f32 {
+        target_h(self).min(self.max_h)
+    }
+
     fn max_scroll(&self) -> usize {
         self.list_len().saturating_sub(ROWS_MAX)
     }
@@ -669,12 +687,14 @@ fn field_changed(s: &State) {
     }
 }
 
-/// Rebuilds the box's content for the current state, and fits the box to it.
+/// Rebuilds the box's content for the current state, and fits the box to it. The mouse's
+/// highlight follows what's under it now (the list may have scrolled under a still cursor).
 fn draw(s: &mut State) {
     if let Err(e) = try_draw(s) {
         crate::log!("start: draw failed: {e}");
     }
     fit_height(s);
+    s.hover = if s.mouse_quiet { None } else { s.mouse.and_then(|(x, y)| spot_at(s, x, y)) };
     place_highlight(s);
 }
 
@@ -695,37 +715,73 @@ fn try_draw(s: &mut State) -> Result<()> {
                 popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, pad + (s.px(ROW_H) - t.h) / 2.0)?;
             }
         } else {
-            rows(s, &layer)?;
+            rows(s, &layer, pad)?;
         }
     } else if s.view == View::AllApps {
+        title(s, &layer, "All apps")?;
+        let top = pad + s.px(HEADER_H);
         if s.apps.is_empty() {
             if let Some(t) = s.text("Reading your apps\u{2026}", 13.0, false, w, 0.55) {
-                popup::sprite(&s.g, &layer, &t, (w - t.w) / 2.0, pad + (s.px(ROW_H) - t.h) / 2.0)?;
+                popup::sprite(&s.g, &layer, &t, pad + s.px(10.0), top + (s.px(ROW_H) - t.h) / 2.0)?;
             }
         } else {
-            rows(s, &layer)?;
+            rows(s, &layer, top)?;
         }
+        footer(s, &layer, "\u{E72B}", "Back")?;
     } else if s.pins.is_empty() {
         empty_state(s, &layer)?;
     } else {
+        title(s, &layer, "Pinned")?;
         pins(s, &layer)?;
+        footer(s, &layer, "\u{E71D}", "All apps")?;
     }
     Ok(())
 }
 
-/// The Start pins: icons with their names under them. A single row sits in the middle;
-/// more rows line up from the left, like a grid.
+/// The box's title, top left.
+fn title(s: &mut State, layer: &ContainerVisual, text: &str) -> Result<()> {
+    let (pad, w) = (s.px(PAD), s.w);
+    if let Some(t) = s.text(text, 13.5, true, w, 0.95) {
+        popup::sprite(&s.g, layer, &t, pad + s.px(10.0), pad + (s.px(HEADER_H) - t.h) / 2.0)?;
+    }
+    Ok(())
+}
+
+/// The row at the bottom left: All apps under the pins, Back under every app. An icon and a
+/// label; the highlight shows it's a button.
+fn footer(s: &mut State, layer: &ContainerVisual, glyph: &str, text: &str) -> Result<()> {
+    let pad = s.px(PAD);
+    let icon = s.text_in(glyph, 14.0, false, 1, s.px(40.0), 0.85);
+    let label = s.text(text, 13.0, false, s.w, 0.92);
+    let bh = s.px(32.0);
+    let y = s.cur_target_h() - s.px(FOOTER_H) + (s.px(FOOTER_H) - bh) / 2.0 - s.px(4.0);
+    let x = pad;
+    let mut tx = x + s.px(12.0);
+    if let Some(ic) = &icon {
+        popup::sprite(&s.g, layer, ic, tx, y + (bh - ic.h) / 2.0)?;
+        tx += ic.w + s.px(10.0);
+    }
+    if let Some(l) = &label {
+        popup::sprite(&s.g, layer, l, tx, y + (bh - l.h) / 2.0)?;
+        tx += l.w;
+    }
+    s.spots.push((Spot::AllApps, (x, y, tx + s.px(14.0), y + bh)));
+    Ok(())
+}
+
+/// The Start pins, under the title: icons with their names under them, in a grid from the
+/// left.
 fn pins(s: &mut State, layer: &ContainerVisual) -> Result<()> {
     let (pad, w) = (s.px(PAD), s.w);
     let cw = ((w - pad * 2.0) / COLS as f32).floor();
     let n = s.pins_shown();
-    let x0 = if n < COLS { ((w - cw * n as f32) / 2.0).round() } else { pad };
+    let top = pad + s.px(HEADER_H);
     let ip = s.px(36.0);
     for i in 0..n {
         let id = s.pins[i].clone();
         let name = s.name_of(&id);
         let (col, row) = ((i % COLS) as f32, (i / COLS) as f32);
-        let (l, t) = (x0 + col * cw, pad + row * s.px(CELL_H));
+        let (l, t) = (pad + col * cw, top + row * s.px(CELL_H));
         s.spots.push((Spot::Pin(i), (l + s.px(2.0), t + s.px(2.0), l + cw - s.px(2.0), t + s.px(CELL_H) - s.px(2.0))));
         let icon_t = t + s.px(14.0);
         if let Some(ic) = s.icon(&id, ip) {
@@ -782,15 +838,16 @@ fn empty_state(s: &mut State, layer: &ContainerVisual) -> Result<()> {
     Ok(())
 }
 
-/// The list's visible rows (matches or every app), and a scroll bar when it doesn't all fit.
-fn rows(s: &mut State, layer: &ContainerVisual) -> Result<()> {
+/// The list's visible rows from `top` (matches or every app), and a scroll bar when it
+/// doesn't all fit.
+fn rows(s: &mut State, layer: &ContainerVisual, top: f32) -> Result<()> {
     let (pad, w) = (s.px(PAD), s.w);
     let (row_h, icon) = (s.px(ROW_H), s.px(26.0));
     let n = s.list_len();
     let end = (s.scroll + ROWS_MAX).min(n);
     for i in s.scroll..end {
         let Some(a) = s.list_entry(i).cloned() else { continue };
-        let y = pad + (i - s.scroll) as f32 * row_h;
+        let y = top + (i - s.scroll) as f32 * row_h;
         s.spots.push((Spot::Row(i), (pad, y + 1.0, w - pad, y + row_h - 1.0)));
         let ix = pad + s.px(10.0);
         if let Some(ic) = s.icon(&a.id, icon) {
@@ -802,7 +859,7 @@ fn rows(s: &mut State, layer: &ContainerVisual) -> Result<()> {
         }
     }
     if n > ROWS_MAX {
-        let track_t = pad + s.px(4.0);
+        let track_t = top + s.px(4.0);
         let track_h = row_h * ROWS_MAX as f32 - s.px(8.0);
         let thumb_h = (track_h * ROWS_MAX as f32 / n as f32).max(s.px(24.0));
         let thumb_t = track_t + (track_h - thumb_h) * (s.scroll as f32 / s.max_scroll().max(1) as f32);
@@ -812,8 +869,9 @@ fn rows(s: &mut State, layer: &ContainerVisual) -> Result<()> {
     Ok(())
 }
 
+/// The highlight: on what the mouse is over, else on the keyboard's pick.
 fn place_highlight(s: &State) {
-    let r = s.sel.and_then(|sel| s.spots.iter().find(|(sp, _)| *sp == sel).map(|(_, r)| *r));
+    let r = s.hover.or(s.sel).and_then(|sel| s.spots.iter().find(|(sp, _)| *sp == sel).map(|(_, r)| *r));
     popup::place(&s.highlight, r);
 }
 
@@ -821,11 +879,15 @@ fn spot_at(s: &State, x: f32, y: f32) -> Option<Spot> {
     s.spots.iter().find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3).map(|(sp, _)| *sp)
 }
 
-/// Moves the selection with the arrow keys: through the pins' grid, or down the list.
+/// Moves the selection with the arrow keys: through the pins' grid or down the list, and on
+/// to the row at the bottom (All apps, Back). The mouse's highlight steps aside meanwhile.
 fn move_sel(s: &mut State, dx: i32, dy: i32) {
+    s.mouse_quiet = true;
     let n = s.list_len();
     let pins = s.pins_shown();
     let empty_state = !s.typed() && s.view == View::Pins && s.pins.is_empty();
+    // The bottom row is there under the pins and under every app (not under matches).
+    let footer = !s.typed() && (s.view == View::AllApps || !s.pins.is_empty());
     let next = match s.sel {
         None if empty_state => Some(Spot::AllApps),
         None if dy > 0 || dx > 0 => {
@@ -838,20 +900,37 @@ fn move_sel(s: &mut State, dx: i32, dy: i32) {
             }
         }
         None => None,
+        Some(Spot::AllApps) if dy < 0 && footer => {
+            if pins > 0 {
+                Some(Spot::Pin(((pins - 1) / COLS) * COLS))
+            } else if n > 0 {
+                Some(Spot::Row(n - 1))
+            } else {
+                Some(Spot::AllApps)
+            }
+        }
         Some(Spot::AllApps) => Some(Spot::AllApps),
         Some(Spot::Pin(i)) => {
             if dx != 0 {
                 let j = i as i32 + dx;
                 Some(Spot::Pin(if j >= 0 && (j as usize) < pins { j as usize } else { i }))
             } else if dy > 0 {
-                Some(Spot::Pin(if i + COLS < pins { i + COLS } else { i }))
+                if i + COLS < pins {
+                    Some(Spot::Pin(i + COLS))
+                } else if footer {
+                    Some(Spot::AllApps)
+                } else {
+                    Some(Spot::Pin(i))
+                }
             } else {
                 Some(Spot::Pin(if i >= COLS { i - COLS } else { i }))
             }
         }
         Some(Spot::Row(i)) => {
             let last = n.saturating_sub(1);
-            if dy > 0 {
+            if dy > 0 && i == last && footer {
+                Some(Spot::AllApps)
+            } else if dy > 0 {
                 Some(Spot::Row((i + dy as usize).min(last)))
             } else if dy < 0 {
                 Some(Spot::Row(i.saturating_sub((-dy) as usize)))
@@ -873,7 +952,8 @@ fn move_sel(s: &mut State, dx: i32, dy: i32) {
 
 fn activate(s: &mut State, spot: Spot, elevated: bool) {
     if spot == Spot::AllApps {
-        s.view = View::AllApps;
+        // All apps from the pins, Back from every app.
+        s.view = if s.view == View::AllApps { View::Pins } else { View::AllApps };
         query_changed(s);
         return;
     }
@@ -1135,6 +1215,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return r;
         }
     }
+    // Start has the keyboard: what was typed while it opened goes to it now (dock.rs).
+    if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 != WA_INACTIVE {
+        crate::dock::end_key_capture();
+    }
     let mut menu_at = None;
     let handled = START.with(|c| {
         let Ok(mut guard) = c.try_borrow_mut() else { return false };
@@ -1147,9 +1231,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let (x, y) = s.to_card(wx, wy);
         match msg {
             WM_MOUSEMOVE => {
-                let spot = if inside { spot_at(s, x, y) } else { None };
-                if spot.is_some() && spot != s.sel {
-                    s.sel = spot;
+                if !s.tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    s.tracking = true;
+                }
+                // Windows also sends this when the content changes under a still cursor:
+                // only a real move brings the mouse's highlight back after typing.
+                let moved = s.mouse.is_none_or(|(mx, my)| (mx - x).abs() >= 1.0 || (my - y).abs() >= 1.0);
+                s.mouse = inside.then_some((x, y));
+                if moved {
+                    s.mouse_quiet = false;
+                }
+                if !s.mouse_quiet {
+                    let spot = if inside { spot_at(s, x, y) } else { None };
+                    if spot != s.hover {
+                        s.hover = spot;
+                        // While searching, what you point at is what Enter opens.
+                        if s.typed() && spot.is_some() {
+                            s.sel = spot;
+                        }
+                        place_highlight(s);
+                    }
+                }
+                true
+            }
+            0x02A3 => {
+                // WM_MOUSELEAVE: the mouse's highlight goes with it.
+                s.tracking = false;
+                s.mouse = None;
+                if s.hover.take().is_some() {
                     place_highlight(s);
                 }
                 true
@@ -1185,11 +1298,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let to = (s.scroll as i32 - notches * 3).clamp(0, s.max_scroll() as i32) as usize;
                 if to != s.scroll {
                     s.scroll = to;
+                    // The highlight stays under the cursor, on whatever scrolled there.
+                    s.mouse_quiet = false;
                     draw(s);
+                    if s.typed() && s.hover.is_some() {
+                        s.sel = s.hover;
+                    }
                 }
                 true
             }
             WM_CHAR => {
+                s.mouse_quiet = true;
                 type_char(s, wp.0 as u32);
                 true
             }

@@ -79,6 +79,8 @@ const TIMER_REGION: usize = 21;
 const TIMER_BUTTONS_CREATED: usize = 22;
 /// Opens Start a moment after a tap of the Windows key.
 const TIMER_START_KEY: usize = 24;
+/// Lets held keys out if Start never took the keyboard.
+const TIMER_KEY_CAPTURE: usize = 25;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -140,9 +142,8 @@ enum Kind {
     Network,
     Battery,
     Clock,
-    /// Start's search field, All apps button and power button, while the dock is a search bar.
+    /// Start's search field and power button, while the dock is a search bar.
     Search,
-    AllApps,
     Power,
 }
 
@@ -637,6 +638,57 @@ static WIN_KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
     /// The Windows key is down, and whether another key went down meanwhile.
     static WIN_HELD: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Start is opening: keys typed meanwhile are held here (they'd go to the window that had
+    /// the keyboard), and replayed once Start has it.
+    static CAPTURE: RefCell<Option<Vec<KBDLLHOOKSTRUCT>>> = const { RefCell::new(None) };
+}
+
+/// Holds the keys typed from now until Start has the keyboard (`end_key_capture`), so typing
+/// right after the Windows key or a click on Start isn't lost. Gives up after a second.
+pub fn begin_key_capture() {
+    if WIN_KEY_HOOK.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    CAPTURE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(Vec::new());
+        }
+    });
+    let h = DOCK_HWND.load(Ordering::SeqCst);
+    unsafe { SetTimer(Some(HWND(h as _)), TIMER_KEY_CAPTURE, 1000, None) };
+}
+
+/// Replays the held keys, in order, to whatever has the keyboard now (Start).
+pub fn end_key_capture() {
+    let Some(keys) = CAPTURE.with(|c| c.borrow_mut().take()) else { return };
+    let h = DOCK_HWND.load(Ordering::SeqCst);
+    unsafe {
+        let _ = KillTimer(Some(HWND(h as _)), TIMER_KEY_CAPTURE);
+    }
+    if keys.is_empty() {
+        return;
+    }
+    log!("dock: replaying {} key event(s) typed while Start opened", keys.len());
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|k| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if k.flags.0 & LLKHF_UP.0 != 0 {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            if k.flags.0 & LLKHF_EXTENDED.0 != 0 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(k.vkCode as u16), wScan: k.scanCode as u16, dwFlags: flags, time: 0, dwExtraInfo: OUR_KEYS } },
+            }
+        })
+        .collect();
+    unsafe {
+        SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
 }
 
 /// dwExtraInfo of the key events the hook sends itself.
@@ -675,6 +727,21 @@ unsafe extern "system" fn win_key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRE
         let vk = VIRTUAL_KEY(k.vkCode as u16);
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
+        if k.dwExtraInfo != OUR_KEYS && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            // Start is opening: hold the key for it (the Windows key itself goes on, and
+            // lets out what was held: a second tap closes Start).
+            if !is_win {
+                let held = CAPTURE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.as_mut().map(|keys| keys.push(*k)).is_some()
+                });
+                if held {
+                    return LRESULT(1);
+                }
+            } else {
+                end_key_capture();
+            }
+        }
         if k.dwExtraInfo != OUR_KEYS {
             if is_win && down {
                 if WIN_HELD.get().is_none() {
@@ -685,6 +752,11 @@ unsafe extern "system" fn win_key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRE
                 let mouse = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|b| unsafe { GetAsyncKeyState(b.0 as i32) } < 0);
                 if lone && !mouse {
                     send_keys(&[(VIRTUAL_KEY(VK_MASK), false), (VIRTUAL_KEY(VK_MASK), true), (vk, true)]);
+                    // Opening Start (unless it's open, and this closes it): hold what's
+                    // typed until it has the keyboard.
+                    if !crate::start::is_open() {
+                        begin_key_capture();
+                    }
                     let h = DOCK_HWND.load(Ordering::SeqCst);
                     unsafe {
                         let _ = PostMessageW(Some(HWND(h as _)), crate::start::WM_APP_START_KEY, WPARAM(0), LPARAM(0));
@@ -873,12 +945,18 @@ fn perform(hwnd: HWND, action: Action) {
                 crate::start::close();
                 return;
             }
+            // Typing straight after the click shouldn't go to the window behind Start (not
+            // for --poke, which never takes the keyboard).
+            if !crate::popup::PASSIVE.with(|p| p.get()) {
+                begin_key_capture();
+            }
             let Some((mut g, scale, mon, bar, docked)) = with_dock(|d| {
                 d.hover = None;
                 d.update_hover(None);
                 d.searching = true;
                 d.reveal();
                 d.layout();
+                d.scene.swift = true;
                 d.redraw();
                 let bar = RECT {
                     left: d.win.left + d.bar_l as i32,
@@ -894,6 +972,7 @@ fn perform(hwnd: HWND, action: Action) {
             let picks = crate::start::show(&mut g, bar, scale, mon, hwnd, docked, by_key);
             with_dock(|d| {
                 d.searching = false;
+                d.scene.swift = true;
                 if !picks.is_empty() {
                     for p in &picks {
                         d.pins.push(pins::resolve(p));
@@ -902,6 +981,7 @@ fn perform(hwnd: HWND, action: Action) {
                     d.refresh_windows(true);
                 }
                 d.layout();
+                d.scene.swift = true;
                 d.redraw();
             });
         }
@@ -1415,9 +1495,7 @@ impl Dock {
             items.push(Item { kind: Kind::Start, l: start_l, t: m, r: start_l + logo, b: m + logo });
             let power_w = self.s(STATUS_CELL);
             let power_l = (bar_l + bar_w - m - logo / 2.0 - power_w / 2.0).round();
-            let all_l = power_l - power_w - self.s(2.0);
-            items.push(Item { kind: Kind::Search, l: start_l + logo + m, t: st_t, r: all_l - self.s(6.0), b: st_b });
-            items.push(Item { kind: Kind::AllApps, l: all_l, t: st_t, r: all_l + power_w, b: st_b });
+            items.push(Item { kind: Kind::Search, l: start_l + logo + m, t: st_t, r: power_l - self.s(6.0), b: st_b });
             items.push(Item { kind: Kind::Power, l: power_l, t: st_t, r: power_l + power_w, b: st_b });
             self.bar_l = bar_l;
             self.bar_r = bar_l + bar_w;
@@ -1748,7 +1826,6 @@ impl Dock {
                     let key = format!("search:{w}:{selected}:{text}");
                     ("search".to_string(), Content::Search { text, selected }, key, false, Indicator::None)
                 }
-                Kind::AllApps => ("allapps".to_string(), Content::Glyph { glyph: "\u{E71D}".into(), alpha: 1.0 }, "glyph:\u{E71D}:1".into(), false, Indicator::None),
                 Kind::Power => ("power".to_string(), Content::Glyph { glyph: "\u{E7E8}".into(), alpha: 1.0 }, "glyph:\u{E7E8}:1".into(), false, Indicator::None),
             };
             // Badges: the overlay icon an app's window set (ITaskbarList3), and the clock's
@@ -1841,7 +1918,6 @@ impl Dock {
             Kind::Battery => snap.battery.map(|(p, c)| format!("Battery {p}%{}", if c { ", plugged in" } else { "" })).unwrap_or_default(),
             Kind::Clock => snap.long_date.clone(),
             Kind::Power => "Power".to_string(),
-            Kind::AllApps => "All apps".to_string(),
             Kind::Sep | Kind::Search => String::new(),
         }
     }
@@ -1904,7 +1980,7 @@ impl Dock {
             Some(it) => {
                 let hl = match it.kind {
                     Kind::Tray(_) => Some((it.l + 1.0, it.t + 1.0, it.r - 1.0, it.b - 1.0)),
-                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock | Kind::Power | Kind::AllApps => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
+                    Kind::Overflow | Kind::Volume | Kind::Network | Kind::Battery | Kind::Clock | Kind::Power => Some((it.l, it.t + self.s(3.0), it.r, it.b - self.s(3.0))),
                     _ => None,
                 };
                 ((it.l + it.r) / 2.0, hl)
@@ -2362,7 +2438,6 @@ impl Dock {
         match (kind, button) {
             (Kind::Start, WM_LBUTTONUP) => Action::Start(false),
             (Kind::Power, WM_LBUTTONUP) => Action::Power(anchor),
-            (Kind::AllApps, WM_LBUTTONUP) => Action::Run(crate::start::toggle_all_apps),
             (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.start_menu(), anchor),
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
             (Kind::App(i), WM_MBUTTONUP) => self.apps[i].launch_target().map(Action::Launch).unwrap_or(Action::None),
@@ -2777,6 +2852,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         perform(hwnd, Action::Start(true));
                     }
                 }
+                TIMER_KEY_CAPTURE => {
+                    log!("dock: Start didn't take the keyboard; letting held keys out");
+                    end_key_capture();
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -2805,7 +2884,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // A moment later: explorer handles the key too (it reveals its hidden taskbar),
             // and Start should get the keyboard after that, not before.
-            unsafe { SetTimer(Some(hwnd), TIMER_START_KEY, 60, None) };
+            unsafe { SetTimer(Some(hwnd), TIMER_START_KEY, 40, None) };
             return LRESULT(0);
         }
         tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS | crate::taskband::WM_APP_TASKBAND_CHANGED => {
