@@ -85,8 +85,17 @@ struct State {
     dock_pins: Vec<String>,
     /// A menu over the box has the activation: losing it doesn't close the box.
     menu_open: bool,
+    /// Opened by the Windows key, and when: explorer may take the keyboard right after (it
+    /// handles the key too), which mustn't close Start.
+    by_key: bool,
+    opened: std::time::Instant,
     done: bool,
 }
+
+/// Timer that takes the keyboard back from explorer just after a Windows-key opening.
+const TIMER_REFOCUS: usize = 0x57A1;
+/// How long after opening a loss of the keyboard to the taskbar counts as explorer's doing.
+const REFOCUS_GRACE_MS: u128 = 700;
 
 thread_local! {
     static START: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -199,7 +208,7 @@ fn take_back(hwnd: HWND) {
 /// Opens Start above `bar` (the dock's bar, in screen coordinates) and runs it until it
 /// closes. `docked` lists the dock's pins (launch strings and targets), so "Pin to dock" is
 /// offered only for apps not there yet. Returns the "Pin to dock" picks, as pins.txt entries.
-pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked: Vec<String>) -> Vec<String> {
+pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked: Vec<String>, by_key: bool) -> Vec<String> {
     if is_open() {
         return Vec::new();
     }
@@ -208,7 +217,7 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
     let w = (bar.right - bar.left) as f32;
     let h = px(PAD) * 2.0 + px(HEADER_H) * 2.0 + px(CELL_H) * PIN_ROWS as f32 + px(LIST_ROW_H) * LIST_ROWS as f32;
     let anchor = POINT { x: (bar.left + bar.right) / 2, y: bar.top - px(8.0) as i32 };
-    crate::log!("start: open");
+    crate::log!("start: open{}", if by_key { " (Windows key)" } else { "" });
     // Picks up apps installed since the last look; the list read earlier shows meanwhile.
     crate::apps::refresh(notify, WM_APP_APPS);
     let Some(card) = popup::open(g, w!("WinDockStart"), Some(wndproc), w, h, anchor, s, mon) else { return Vec::new() };
@@ -241,6 +250,8 @@ pub fn show(g: &mut Gfx, bar: RECT, scale: f32, mon: RECT, notify: HWND, docked:
         launch: None,
         dock_pins: Vec::new(),
         menu_open: false,
+        by_key,
+        opened: std::time::Instant::now(),
         done: false,
     };
     refilter(&mut state);
@@ -708,9 +719,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ACTIVATE => {
                 if (wp.0 & 0xffff) as u32 == WA_INACTIVE && !s.card.passive && !s.menu_open {
-                    s.done = true;
+                    let to = if lp.0 != 0 { HWND(lp.0 as _) } else { unsafe { GetForegroundWindow() } };
+                    let class = if to.is_invalid() { String::new() } else { crate::util::class_name(to) };
+                    let explorer_ui = matches!(class.as_str(), "" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow");
+                    if s.by_key && explorer_ui && s.opened.elapsed().as_millis() < REFOCUS_GRACE_MS {
+                        crate::log!("start: '{class}' took the keyboard right after the Windows key; taking it back");
+                        unsafe {
+                            SetTimer(Some(hwnd), TIMER_REFOCUS, 30, None);
+                        }
+                    } else {
+                        crate::log!("start: closing, '{class}' took the keyboard");
+                        s.done = true;
+                    }
                 }
                 false
+            }
+            WM_TIMER if wp.0 == TIMER_REFOCUS => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_REFOCUS);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                    if GetForegroundWindow() != hwnd {
+                        crate::log!("start: couldn't take the keyboard back; closing");
+                        s.done = true;
+                    }
+                }
+                true
             }
             _ => false,
         }

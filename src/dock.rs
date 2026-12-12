@@ -77,6 +77,8 @@ const TIMER_REGION: usize = 21;
 /// badges and progress again (they went to explorer before our taskband existed). It's what
 /// they get when explorer restarts.
 const TIMER_BUTTONS_CREATED: usize = 22;
+/// Opens Start a moment after a tap of the Windows key.
+const TIMER_START_KEY: usize = 24;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -237,8 +239,9 @@ enum Action {
     Mixer(POINT),
     Calendar(POINT),
     Run(fn()),
-    /// Opens Start (the dock becomes a search bar), or closes it.
-    Start,
+    /// Opens Start (the dock becomes a search bar), or closes it; true when the Windows key
+    /// did it.
+    Start(bool),
     /// Start's power button: its menu.
     Power(POINT),
 }
@@ -864,7 +867,7 @@ fn perform(hwnd: HWND, action: Action) {
             crate::calendar::show(&mut g, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon);
             note_closed(4, anchor.x);
         }
-        Action::Start => {
+        Action::Start(by_key) => {
             if crate::start::is_open() {
                 crate::start::close();
                 return;
@@ -887,7 +890,7 @@ fn perform(hwnd: HWND, action: Action) {
             }) else {
                 return;
             };
-            let picks = crate::start::show(&mut g, bar, scale, mon, hwnd, docked);
+            let picks = crate::start::show(&mut g, bar, scale, mon, hwnd, docked, by_key);
             with_dock(|d| {
                 d.searching = false;
                 if !picks.is_empty() {
@@ -2352,7 +2355,7 @@ impl Dock {
             let _ = GetCursorPos(&mut cursor);
         }
         match (kind, button) {
-            (Kind::Start, WM_LBUTTONUP) => Action::Start,
+            (Kind::Start, WM_LBUTTONUP) => Action::Start(false),
             (Kind::Power, WM_LBUTTONUP) => Action::Power(anchor),
             (Kind::Start, WM_RBUTTONUP) => Action::Menu(self.start_menu(), anchor),
             (Kind::App(i), WM_LBUTTONUP) => self.click_app(i, anchor),
@@ -2760,6 +2763,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         unsafe { wndproc(hwnd, m, w, l) };
                     }
                 }
+                TIMER_START_KEY => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_START_KEY);
+                    }
+                    if !crate::start::is_open() {
+                        perform(hwnd, Action::Start(true));
+                    }
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -2786,7 +2797,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if menu::is_open() {
                 menu::close();
             }
-            Action::Start
+            // A moment later: explorer handles the key too (it reveals its hidden taskbar),
+            // and Start should get the keyboard after that, not before.
+            unsafe { SetTimer(Some(hwnd), TIMER_START_KEY, 60, None) };
+            return LRESULT(0);
         }
         tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS | crate::taskband::WM_APP_TASKBAND_CHANGED => {
             if with_dock(|d| {
@@ -3020,7 +3034,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         2 => find(&Kind::Volume).map(Action::Mixer),
                         3 => find(&Kind::Start).map(|a| Action::Menu(d.start_menu(), a)),
                         7 => find(&Kind::Clock).map(Action::Calendar),
-                        8 => Some(Action::Start),
+                        8 => Some(Action::Start(false)),
                         _ => None,
                     }
                 })

@@ -8,8 +8,12 @@ settings, the taskbar setting it restores) in `state/`; a release build keeps th
 ## Working on it
 
 - The user uses this PC while we work: never send synthetic mouse or keyboard input.
-  Check visuals with screenshots; `win-dock --poke overflow|mixer|menu|preview|peek` opens a
-  pop-up without taking focus (it closes itself).
+  Check visuals with screenshots; `win-dock --poke overflow|mixer|menu|calendar|start|preview|peek`
+  opens a pop-up without taking focus (it closes itself). Typing into Start can be tested by
+  posting WM_CHAR to its window (class `WinDockStart`), which touches nothing else.
+- The dock loads `win_dock_hook.dll` (hook/lib.rs, embedded in the exe) into explorer's taskbar
+  thread; explorer keeps a copy loaded until it next runs a hook, so each build writes its own
+  file under `state\hook\`.
 - The running dock locks `target\debug\win-dock.exe`: `win-dock --quit`, build, start it
   again. `win-dock --restore` brings the taskbar back after a hard kill.
 - `tools\showcase.ps1` retakes `.github/readme/dock.png`, the README's image, from the running dock.
