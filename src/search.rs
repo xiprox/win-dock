@@ -1,7 +1,7 @@
 //! Finding apps by what you type, and learning from what you pick.
 //!
-//! Matching ranks how a name matches: the whole name, its start, the start of one of its
-//! words, several words' starts in order ("vis code"), its initials ("vsc"), and last any
+//! Matching ranks how a name matches: the whole name, its start, its initials ("vsc"), the
+//! start of one of its words, several words' starts in order ("vis code"), and last any
 //! letters in order. Learning works like Firefox's address bar "adaptive history": each launch
 //! records what was typed and which app was picked, and later queries that the recorded text
 //! starts with boost that app. Weights halve every two weeks, so habits can change.
@@ -37,6 +37,12 @@ pub fn score(query: &str, name: &str) -> Option<f32> {
         return Some(90.0 - tiebreak);
     }
     let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // Initials: "vsc" for Visual Studio Code. Above a later word's start: "vs" means Visual
+    // Studio sooner than "Developer PowerShell for VS 2022".
+    let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
+    if q.chars().count() >= 2 && !q.contains(' ') && initials.starts_with(&q) {
+        return Some(82.0 - tiebreak);
+    }
     if let Some(i) = words.iter().position(|w| w.starts_with(&q)) {
         return Some(80.0 - i as f32 - tiebreak);
     }
@@ -54,11 +60,6 @@ pub fn score(query: &str, name: &str) -> Option<f32> {
         if all {
             return Some(78.0 - tiebreak);
         }
-    }
-    // Initials: "vsc" for Visual Studio Code.
-    let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if q.chars().count() >= 2 && initials.starts_with(&q) {
-        return Some(75.0 - tiebreak);
     }
     // Any letters in order, scored down by how spread out they are.
     if q.chars().count() >= 2 {
@@ -211,6 +212,15 @@ mod tests {
         // A name's start beats a later word's start.
         assert_eq!(top(&list, "ch", &l, 0), "Chess");
         assert!(score("zz", "Steam").is_none());
+    }
+
+    #[test]
+    fn initials_beat_a_later_word() {
+        let list = apps(&["Developer PowerShell for VS 2022", "Visual Studio Code", "Microsoft Store"]);
+        let l = Learned::default();
+        assert_eq!(top(&list, "vs", &l, 0), "Visual Studio Code");
+        // A later word still counts when nothing has those initials.
+        assert_eq!(top(&list, "store", &l, 0), "Microsoft Store");
     }
 
     #[test]
