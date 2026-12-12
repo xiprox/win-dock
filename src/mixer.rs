@@ -188,7 +188,7 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     let sep = px(9.0);
     let apps_h = if apps.is_empty() { 0.0 } else { apps.len() as f32 * row_h + sep };
     let card_h = pad + apps_h + row_h + pad;
-    let Some(card) = popup::open(g, w!("RustDockMixer"), Some(wndproc), card_w, card_h, anchor, s, mon) else { return };
+    let Some(card) = popup::open(g, w!("WinDockMixer"), Some(wndproc), card_w, card_h, anchor, s, mon) else { return };
     let content = card.content.clone();
     // The knob: a dark disc with a hairline edge, drawn once.
     let knob_px = px(KNOB);

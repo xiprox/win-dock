@@ -13,18 +13,18 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProc
 use windows::core::PWSTR;
 
 /// Everything the dock writes at runtime (log, taskbar restore state, pins, settings) lives
-/// in one folder: `%LOCALAPPDATA%\rust-dock` for a release build, and `<project>\state` for
+/// in one folder: `%LOCALAPPDATA%\win-dock` for a release build, and `<project>\state` for
 /// a debug build, so a dock under development never touches an installed one's files.
 pub fn state_dir() -> PathBuf {
     #[cfg(debug_assertions)]
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("state");
     #[cfg(not(debug_assertions))]
-    let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rust-dock");
+    let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("win-dock");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-/// Showcase mode (`rust-dock --showcase tixati,foo`): apps, tray icons and mixer rows whose
+/// Showcase mode (`win-dock --showcase tixati,foo`): apps, tray icons and mixer rows whose
 /// name or program path contains one of these words are left out, for screenshots.
 static SHOWCASE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 

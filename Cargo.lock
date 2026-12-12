@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-dock"
+name = "win-dock"
 version = "0.1.0"
 dependencies = [
  "windows",

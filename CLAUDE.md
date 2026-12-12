@@ -1,17 +1,17 @@
-# rust-dock
+# win-dock
 
 A macOS-style dock that replaces the Windows 11 taskbar, in Rust (`windows` crate 0.61,
 Windows.UI.Composition for drawing). A debug build keeps its runtime files (log, pins,
 settings, the taskbar setting it restores) in `state/`; a release build keeps them in
-`%LOCALAPPDATA%\rust-dock\`.
+`%LOCALAPPDATA%\win-dock\`.
 
 ## Working on it
 
 - The user uses this PC while we work: never send synthetic mouse or keyboard input.
-  Check visuals with screenshots; `rust-dock --poke overflow|mixer|menu|preview|peek` opens a
+  Check visuals with screenshots; `win-dock --poke overflow|mixer|menu|preview|peek` opens a
   pop-up without taking focus (it closes itself).
-- The running dock locks `target\debug\rust-dock.exe`: `rust-dock --quit`, build, start it
-  again. `rust-dock --restore` brings the taskbar back after a hard kill.
+- The running dock locks `target\debug\win-dock.exe`: `win-dock --quit`, build, start it
+  again. `win-dock --restore` brings the taskbar back after a hard kill.
 - `tools\showcase.ps1` retakes `.github/readme/dock.png`, the README's image, from the running dock.
 
 ## Committing

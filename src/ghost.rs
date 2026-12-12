@@ -32,13 +32,13 @@ pub fn show(g: &mut Gfx, icon: HICON, pt: POINT, scale: f32) {
         let Ok(hinst) = GetModuleHandleW(None) else { return };
         let hinst: HINSTANCE = hinst.into();
         if !REGISTERED.get() {
-            let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("RustDockGhost"), ..Default::default() };
+            let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: hinst, lpszClassName: w!("WinDockGhost"), ..Default::default() };
             RegisterClassExW(&wc);
             REGISTERED.set(true);
         }
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            w!("RustDockGhost"),
+            w!("WinDockGhost"),
             None,
             WS_POPUP,
             pt.x - size / 2,

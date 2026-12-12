@@ -162,8 +162,8 @@ pub fn load() -> Vec<Pin> {
             d
         }
     };
-    write_list(&pins_file(), "rust-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &merged);
-    write_list(&snapshot_file(), "the Windows taskbar's pins at the last sync (rust-dock reads, never writes, the taskbar)", &now);
+    write_list(&pins_file(), "win-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &merged);
+    write_list(&snapshot_file(), "the Windows taskbar's pins at the last sync (win-dock reads, never writes, the taskbar)", &now);
     let pins: Vec<Pin> = merged.iter().map(|e| resolve(e)).collect();
     for p in &pins {
         log!("pins: {} entry={} target={:?} aumid={:?}", p.name, p.entry, p.target, p.aumid);
@@ -275,7 +275,7 @@ fn apps_folder_name(aumid: &str) -> Option<String> {
 
 pub fn save(pins: &[Pin]) {
     let entries: Vec<String> = pins.iter().map(|p| p.entry.clone()).collect();
-    write_list(&pins_file(), "rust-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &entries);
+    write_list(&pins_file(), "win-dock pins, in order: a .lnk path, an exe path, or app:<AUMID>", &entries);
 }
 
 pub fn resolve(entry: &str) -> Pin {

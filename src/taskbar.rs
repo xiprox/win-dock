@@ -4,7 +4,7 @@
 //! 1. Switch the taskbar to auto-hide (ABM_SETSTATE) so it stops reserving the work area.
 //!    This is a persisted user setting, so the original value is written to
 //!    `state/taskbar-state.txt` first and put back on exit, on Ctrl+C, on a panic, or by
-//!    running `rust-dock --restore` after a hard kill.
+//!    running `win-dock --restore` after a hard kill.
 //! 2. SW_HIDE every Shell_TrayWnd / Shell_SecondaryTrayWnd (one per monitor).
 //! 3. Clip them to an empty window region, so even a frame where explorer re-shows the bar
 //!    (Win key, flashing button, edge hover) draws nothing and takes no clicks.
@@ -155,7 +155,7 @@ impl TaskbarHider {
 }
 
 /// Puts the taskbar back: removes the empty region, shows the windows and restores the
-/// auto-hide setting saved at startup. Also what `rust-dock --restore` runs.
+/// auto-hide setting saved at startup. Also what `win-dock --restore` runs.
 pub fn restore_from_state_file() {
     let mut bars = explorer_taskbars();
     let remembered: Vec<isize> = HIDDEN.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();

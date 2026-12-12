@@ -12,7 +12,7 @@
 param(
     [string]$Out = (Join-Path (Split-Path $PSScriptRoot -Parent) '.github\readme\dock.png'),
     # Apps, tray icons and mixer rows to leave out of the image, by a word of their name or
-    # program path (the dock's showcase mode, `rust-dock --showcase`).
+    # program path (the dock's showcase mode, `win-dock --showcase`).
     [string[]]$Hide = @('tixati'),
     # The captured area at 100% scale, centred on the dock at the bottom of the screen.
     [int]$Width = 1640,
@@ -26,7 +26,7 @@ public static class Showcase {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string c, string t);
     // In C#, so the title is a real null: PowerShell would pass $null as "" and match nothing.
-    public static IntPtr Dock() { return FindWindowW("RustDock", null); }
+    public static IntPtr Dock() { return FindWindowW("WinDock", null); }
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfoW(uint a, uint b, StringBuilder s, uint f);
@@ -42,7 +42,7 @@ public static class Showcase {
             if (!IsWindowVisible(h)) return true;
             var c = new StringBuilder(64); GetClassNameW(h, c, 64);
             var n = c.ToString();
-            if (n == "RustDockMenu" || n == "RustDockMixer" || n == "RustDockOverflow") found = true;
+            if (n == "WinDockMenu" || n == "WinDockMixer" || n == "WinDockOverflow") found = true;
             return true;
         }, IntPtr.Zero);
         return found;
@@ -53,7 +53,7 @@ public static class Showcase {
 [Showcase]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 
 $dock = [Showcase]::Dock()
-$proc = Get-Process rust-dock -ErrorAction SilentlyContinue | Select-Object -First 1
+$proc = Get-Process win-dock -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($dock -eq [IntPtr]::Zero -or -not $proc) {
     Write-Output 'The dock is not running. Start it, then run this again.'
     exit 1

@@ -2,9 +2,9 @@ name: Release
 
 # Every push to main updates release-please's release PR (version bump and changelog, from
 # conventional commits). Merging that PR creates the GitHub release, and the build job then builds
-# rust-dock.exe and attaches it to the release.
+# win-dock.exe and attaches it to the release.
 #
-# Run it by hand (Actions → Release → Run workflow) for a dry run: it builds rust-dock.exe and keeps
+# Run it by hand (Actions → Release → Run workflow) for a dry run: it builds win-dock.exe and keeps
 # it as a workflow artifact, without touching any release.
 
 on:
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # build.rs embeds rust-dock.manifest, so the exe starts from Explorer without a console window.
+      # build.rs embeds win-dock.manifest, so the exe starts from Explorer without a console window.
       - run: cargo build --release --locked
 
       - name: Attach to the release
@@ -49,11 +49,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ needs.release-please.outputs.tag }}" target/release/rust-dock.exe --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "${{ needs.release-please.outputs.tag }}" target/release/win-dock.exe --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Keep the dry run's build
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: rust-dock
-          path: target/release/rust-dock.exe
+          name: win-dock
+          path: target/release/win-dock.exe

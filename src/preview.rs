@@ -244,14 +244,14 @@ fn host(g: &Gfx) -> Option<(HWND, ContainerVisual)> {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("RustDockPreview"),
+            lpszClassName: w!("WinDockPreview"),
             ..Default::default()
         };
         RegisterClassExW(&wc);
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            w!("RustDockPreview"),
-            w!("rust-dock preview"),
+            w!("WinDockPreview"),
+            w!("win-dock preview"),
             WS_POPUP,
             0,
             0,

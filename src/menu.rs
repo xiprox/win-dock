@@ -86,7 +86,7 @@ pub fn show(g: &mut Gfx, items: &[MenuItem], anchor: POINT, scale: f32, mon: REC
     }
     let card_h = (y + pad).round();
 
-    let card = popup::open(g, w!("RustDockMenu"), Some(wndproc), card_w, card_h, anchor, s, mon)?;
+    let card = popup::open(g, w!("WinDockMenu"), Some(wndproc), card_w, card_h, anchor, s, mon)?;
     let highlight = popup::highlight(g, &card.content, s).ok()?;
     let check = if any_check { g.text("\u{E73E}", 12.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.95)) } else { None };
     for (i, item) in items.iter().enumerate() {

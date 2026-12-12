@@ -65,7 +65,7 @@ pub fn open(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, h: f32, anchor: P
         CreateWindowExW(
             ex,
             class,
-            w!("rust-dock pop-up"),
+            w!("win-dock pop-up"),
             WS_POPUP,
             (cx - margin) as i32,
             (cy - margin) as i32,

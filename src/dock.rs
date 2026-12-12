@@ -307,7 +307,7 @@ fn create_surface_window(class: PCWSTR, hinst: HINSTANCE, r: RECT) -> HWND {
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class,
-            w!("rust-dock"),
+            w!("win-dock"),
             WS_POPUP,
             r.left,
             r.top,
@@ -325,12 +325,12 @@ fn create_surface_window(class: PCWSTR, hinst: HINSTANCE, r: RECT) -> HWND {
 pub fn run(opts: Options) {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        register_class(w!("RustDock"), Some(wndproc), hinst);
-        register_class(w!("RustDockOverlay"), Some(overlay_proc), hinst);
+        register_class(w!("WinDock"), Some(wndproc), hinst);
+        register_class(w!("WinDockOverlay"), Some(overlay_proc), hinst);
         let mon = primary_monitor();
         let first = RECT { left: mon.left, top: mon.bottom - 80, right: mon.right, bottom: mon.bottom };
-        let hwnd = create_surface_window(w!("RustDock"), hinst, first);
-        let overlay = create_surface_window(w!("RustDockOverlay"), hinst, first);
+        let hwnd = create_surface_window(w!("WinDock"), hinst, first);
+        let overlay = create_surface_window(w!("WinDockOverlay"), hinst, first);
         DOCK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
 
@@ -365,7 +365,7 @@ pub fn run(opts: Options) {
             traycfg: crate::traycfg::Settings::load(),
             placement_override: HashMap::new(),
             slow_ticks: 0,
-            poke_msg: RegisterWindowMessageW(w!("RustDockPoke")),
+            poke_msg: RegisterWindowMessageW(w!("WinDockPoke")),
             recover_attempts: HashMap::new(),
             pid_exe: HashMap::new(),
             preview_hover: None,
@@ -918,7 +918,7 @@ impl Dock {
                 return false;
             }
             let cls = class_name(fg);
-            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "RustDock" | "RustDockMenu" | "RustDockOverflow" | "RustDockMixer") {
+            if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "WinDock" | "WinDockMenu" | "WinDockOverflow" | "WinDockMixer") {
                 return false;
             }
             let style = GetWindowLongW(fg, GWL_STYLE) as u32;
@@ -2233,7 +2233,7 @@ fn showcase_hides_icon(i: &tray::TrayIcon) -> bool {
     crate::util::showcase_hides(&[i.exe.as_deref().unwrap_or(""), &i.tip])
 }
 
-/// WM_COPYDATA tag of `rust-dock --showcase <words>`: the words, as UTF-16.
+/// WM_COPYDATA tag of `win-dock --showcase <words>`: the words, as UTF-16.
 pub const COPYDATA_SHOWCASE: usize = 0x5D0C_A5E0;
 
 fn work_area_bottom() -> i32 {

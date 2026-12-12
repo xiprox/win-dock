@@ -1,10 +1,10 @@
-//! rust-dock: a prototype macOS-style dock that replaces the Windows 11 taskbar.
+//! win-dock: a prototype macOS-style dock that replaces the Windows 11 taskbar.
 //!
-//!   rust-dock                 run the dock (hides the taskbar, hosts the tray)
-//!   rust-dock --keep-taskbar  run without touching explorer's taskbar
-//!   rust-dock --no-tray       run without taking over the notification area
-//!   rust-dock --list          print every top-level window and why it is / isn't in the dock
-//!   rust-dock --restore       bring the taskbar back after the dock was killed
+//!   win-dock                 run the dock (hides the taskbar, hosts the tray)
+//!   win-dock --keep-taskbar  run without touching explorer's taskbar
+//!   win-dock --no-tray       run without taking over the notification area
+//!   win-dock --list          print every top-level window and why it is / isn't in the dock
+//!   win-dock --restore       bring the taskbar back after the dock was killed
 
 mod dock;
 mod droptarget;
@@ -83,9 +83,9 @@ fn main() {
             }
         };
         unsafe {
-            match FindWindowW(w!("RustDock"), None) {
+            match FindWindowW(w!("WinDock"), None) {
                 Ok(h) if !h.is_invalid() => {
-                    let _ = PostMessageW(Some(h), RegisterWindowMessageW(w!("RustDockPoke")), WPARAM(code), LPARAM(0));
+                    let _ = PostMessageW(Some(h), RegisterWindowMessageW(w!("WinDockPoke")), WPARAM(code), LPARAM(0));
                 }
                 _ => println!("no running dock found"),
             }
@@ -100,7 +100,7 @@ fn main() {
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
         let words: Vec<u16> = args.get(i + 1).map(String::as_str).unwrap_or("").encode_utf16().collect();
         let cds = COPYDATASTRUCT { dwData: dock::COPYDATA_SHOWCASE, cbData: (words.len() * 2) as u32, lpData: words.as_ptr() as *mut _ };
-        match unsafe { FindWindowW(w!("RustDock"), None) } {
+        match unsafe { FindWindowW(w!("WinDock"), None) } {
             Ok(h) if !h.is_invalid() => unsafe {
                 SendMessageW(h, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&cds as *const _ as isize)));
             },
@@ -112,7 +112,7 @@ fn main() {
         // Ask a running dock to shut down cleanly (it restores the taskbar on the way out).
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
-        match unsafe { FindWindowW(w!("RustDock"), None) } {
+        match unsafe { FindWindowW(w!("WinDock"), None) } {
             Ok(h) if !h.is_invalid() => unsafe {
                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                 println!("asked the running dock to quit");
@@ -138,9 +138,9 @@ fn main() {
     }
 
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\rust-dock-singleton"));
+        let _mutex = CreateMutexW(None, true, w!("Local\\win-dock-singleton"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            eprintln!("rust-dock is already running");
+            eprintln!("win-dock is already running");
             return;
         }
         let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true);
@@ -154,7 +154,7 @@ fn main() {
         default_hook(info);
     }));
 
-    log!("---- rust-dock starting ----");
+    log!("---- win-dock starting ----");
     dock::run(dock::Options { hide_taskbar: !has("--keep-taskbar"), tray: !has("--no-tray") });
     // Everything is restored by now. Skip thread-local teardown of the compositor objects
     // (their destruction after the dispatcher queue is gone ended the process with an

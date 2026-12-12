@@ -1,4 +1,4 @@
-# rust-dock
+# win-dock
 
 A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 
@@ -30,17 +30,17 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 
 ## How to install it
 
-rust-dock runs on Windows 11 (x64).
+win-dock runs on Windows 11 (x64).
 
-1. Download `rust-dock.exe` from the [latest release](https://github.com/xiprox/rust-dock/releases/latest).
+1. Download `win-dock.exe` from the [latest release](https://github.com/xiprox/win-dock/releases/latest).
 2. Run it.
    It isn't signed, so the first time, Windows SmartScreen stops it: click "More info", then "Run anyway".
    The taskbar disappears and the dock takes its place.
 3. To bring the taskbar back, right-click Start or an empty spot on the dock and choose "Quit dock and restore the taskbar".
 
 The dock doesn't start with Windows by itself.
-To start it at login, put a shortcut to `rust-dock.exe` in the Startup folder: press Win+R, type `shell:startup`, and press Enter.
-If the dock ever stops without restoring the taskbar, run `rust-dock --restore` from a terminal.
+To start it at login, put a shortcut to `win-dock.exe` in the Startup folder: press Win+R, type `shell:startup`, and press Enter.
+If the dock ever stops without restoring the taskbar, run `win-dock --restore` from a terminal.
 
 ## How it works
 
@@ -48,7 +48,7 @@ If the dock ever stops without restoring the taskbar, run `rust-dock --restore` 
 - **The tray** works because the dock creates a window of the taskbar's own class, `Shell_TrayWnd`, ahead of explorer's.
   Apps' notification icons and taskbar-button calls (badges, progress) reach the dock first, and the dock passes everything on to explorer, so nothing is lost.
 - **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
-- **Files**: the dock keeps its log, pins, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\rust-dock\`.
+- **Files**: the dock keeps its log, pins, settings, and the taskbar setting it restores in `%LOCALAPPDATA%\win-dock\`.
   It sends nothing off your machine.
 
 These flags are for a terminal:
@@ -68,7 +68,7 @@ These flags are for a terminal:
 
 - The dock lives on the primary monitor only.
 - Start, Quick Settings, and the notification center are Windows' own, so they open where Windows puts them, and Start doesn't move up when the dock is taller than the taskbar.
-- On Windows 11 before 24H2, starting `rust-dock.exe` from Explorer also opens a console window.
+- On Windows 11 before 24H2, starting `win-dock.exe` from Explorer also opens a console window.
 - It's a prototype: expect rough edges.
 
 ## How to build it
@@ -79,7 +79,7 @@ With stable Rust installed, run this from the repository's root:
 cargo build --release
 ```
 
-Running it replaces your taskbar, so quit it with `rust-dock --quit` before rebuilding.
+Running it replaces your taskbar, so quit it with `win-dock --quit` before rebuilding.
 A debug build keeps its files in `state\` in the repository instead of `%LOCALAPPDATA%`.
 `tools\showcase.ps1` retakes the image at the top of this page from the running dock, and its `-Hide` parameter lists the apps to leave out.
 

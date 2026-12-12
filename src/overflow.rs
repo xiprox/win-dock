@@ -86,7 +86,7 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     let rows = icons.len().div_ceil(cols);
     let card_w = cols as f32 * cell + pad * 2.0;
     let card_h = rows as f32 * cell + pad * 2.0;
-    let card = popup::open(g, w!("RustDockOverflow"), Some(wndproc), card_w, card_h, anchor, s, mon)?;
+    let card = popup::open(g, w!("WinDockOverflow"), Some(wndproc), card_w, card_h, anchor, s, mon)?;
 
     let highlight = popup::highlight(g, &card.content, s).ok()?;
     let icon_px = px(20.0);
