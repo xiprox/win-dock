@@ -1,6 +1,7 @@
 //! The tray overflow pop-up: tray icons that aren't shown in the dock, in a grid on the
-//! shared pop-up card, with the hovered icon's tooltip as a caption. Clicking an icon
-//! closes the pop-up and forwards the click to the app (which then opens its own menu).
+//! shared pop-up card. Hovering an icon shows its tooltip above it after a short delay
+//! (then instantly while moving between icons). Clicking forwards the click to the app;
+//! dragging an icon out and dropping it on the dock keeps it in the dock.
 
 use std::cell::RefCell;
 
@@ -11,15 +12,19 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 use windows_numerics::{Vector2, Vector3};
 
-use crate::gfx::{Gfx, Rgba};
+use crate::gfx::{Gfx, Rgba, rect};
 use crate::popup::{self, Card};
 use crate::tray::{TrayIcon, TrayMouse};
 use crate::util::{get_x_lparam, get_y_lparam};
+
+const TIMER_TIP: usize = 7;
 
 pub struct Choice {
     pub index: usize,
     pub mouse: TrayMouse,
     pub ctrl: bool,
+    /// Dragged out and dropped on the dock: show it in the dock from now on.
+    pub to_dock: bool,
 }
 
 struct State {
@@ -28,9 +33,13 @@ struct State {
     scale: f32,
     cells: Vec<(f32, f32, f32, f32)>,
     tips: Vec<String>,
-    caption: SpriteVisual,
-    caption_area: (f32, f32, f32),
+    icons: Vec<Option<HICON>>,
+    tip: SpriteVisual,
+    tip_shown: bool,
     hover: Option<usize>,
+    press: Option<(usize, i32, i32)>,
+    dragging: bool,
+    drop_zone: RECT,
     result: Option<Choice>,
     done: bool,
     tracking: bool,
@@ -55,7 +64,8 @@ pub fn close() {
     });
 }
 
-pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: RECT) -> Option<Choice> {
+/// `drop_zone`: the dock's rectangle on screen, where a dragged icon can be dropped.
+pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: RECT, drop_zone: RECT) -> Option<Choice> {
     if icons.is_empty() {
         return None;
     }
@@ -63,71 +73,85 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     let px = |v: f32| (v * s).round();
     let pad = px(8.0);
     let cell = px(36.0);
-    let caption_h = px(30.0);
     let cols = icons.len().min(6);
     let rows = icons.len().div_ceil(cols);
-    let card_w = (cols as f32 * cell + pad * 2.0).max(px(220.0));
-    let card_h = caption_h + rows as f32 * cell + pad * 2.0;
+    let card_w = cols as f32 * cell + pad * 2.0;
+    let card_h = rows as f32 * cell + pad * 2.0;
     let card = popup::open(g, w!("RustDockOverflow"), Some(wndproc), card_w, card_h, anchor, s, mon)?;
 
-    let grid_w = cols as f32 * cell;
-    let x0 = ((card_w - grid_w) / 2.0).round();
-    let y0 = pad + caption_h;
     let highlight = popup::highlight(g, &card.content, s).ok()?;
-    let _ = popup::solid(g, &card.content, Rgba(1.0, 1.0, 1.0, 0.08), pad, caption_h, card_w - pad * 2.0, 1.0, 0.0);
     let icon_px = px(20.0);
     let mut cells = Vec::new();
     for (i, icon) in icons.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
-        let l = x0 + c as f32 * cell;
-        let t = y0 + r as f32 * cell;
+        let l = pad + c as f32 * cell;
+        let t = pad + r as f32 * cell;
         cells.push((l, t, l + cell, t + cell));
         if let Some(surf) = icon.hicon.and_then(|h| g.hicon(h, icon_px)) {
             let _ = popup::sprite(g, &card.content, &surf, l + (cell - surf.w) / 2.0, t + (cell - surf.h) / 2.0);
         }
     }
-    let caption = g.c.CreateSpriteVisual().ok()?;
-    card.content.Children().ok()?.InsertAtTop(&caption).ok()?;
-    let tips: Vec<String> = icons.iter().map(|i| i.tip.lines().next().unwrap_or("").to_string()).collect();
-    let mut state = State {
+    // The tooltip sits above the hovered icon (it may reach into the shadow margin).
+    let tip = g.c.CreateSpriteVisual().ok()?;
+    tip.SetOpacity(0.0).ok()?;
+    card.content.Children().ok()?.InsertAtTop(&tip).ok()?;
+    let state = State {
         card,
         g: g.clone(),
         scale: s,
         cells,
-        tips,
-        caption,
-        caption_area: (pad, pad, card_w - pad * 2.0),
+        tips: icons.iter().map(|i| i.tip.lines().next().unwrap_or("").trim().to_string()).collect(),
+        icons: icons.iter().map(|i| i.hicon).collect(),
+        tip,
+        tip_shown: false,
         hover: None,
+        press: None,
+        dragging: false,
+        drop_zone,
         result: None,
         done: false,
         tracking: false,
         highlight,
     };
-    set_caption(&mut state, None);
     let hwnd = state.card.hwnd;
     OVERFLOW.with(|m| *m.borrow_mut() = Some(state));
     popup::modal_loop(|| OVERFLOW.with(|m| m.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
     let state = OVERFLOW.with(|m| m.borrow_mut().take());
+    crate::ghost::hide();
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
     state.and_then(|s| s.result)
 }
 
-fn set_caption(s: &mut State, idx: Option<usize>) {
-    let (text, alpha) = match idx {
-        Some(i) if !s.tips[i].is_empty() => (s.tips[i].clone(), 0.95),
-        Some(_) => ("(no tooltip)".to_string(), 0.5),
-        None => ("Hidden icons".to_string(), 0.5),
+fn show_tip(s: &mut State, idx: Option<usize>) {
+    let text = idx.map(|i| s.tips[i].clone()).filter(|t| !t.is_empty());
+    let Some(text) = text else {
+        let _ = s.tip.SetOpacity(0.0);
+        s.tip_shown = false;
+        return;
     };
-    let (x, y, w) = s.caption_area;
+    let i = idx.unwrap();
     let sc = s.scale;
-    if let Some(l) = s.g.layout(&text, 12.0 * sc, false, 0, w) {
-        if let Some(surf) = s.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, alpha))) {
-            let _ = s.caption.SetBrush(&surf.brush);
-            let _ = s.caption.SetSize(Vector2 { X: surf.w, Y: surf.h });
-            let _ = s.caption.SetOffset(Vector3 { X: (x + (w - surf.w) / 2.0).round(), Y: (y + (22.0 * sc - surf.h) / 2.0).round(), Z: 0.0 });
-        }
+    let Some(l) = s.g.layout(&text, 12.0 * sc, false, 0, 360.0 * sc) else { return };
+    let pad = (8.0 * sc).round();
+    let w = l.w + pad * 2.0;
+    let h = (l.h + 8.0 * sc).round();
+    if let Some(surf) = s.g.surface(w, h, |dc| {
+        Gfx::fill_round(dc, rect(0.0, 0.0, w, h), 6.0 * sc, Rgba(0.08, 0.08, 0.10, 0.96));
+        Gfx::stroke_round(dc, rect(0.5, 0.5, w - 0.5, h - 0.5), 6.0 * sc - 0.5, Rgba(1.0, 1.0, 1.0, 0.12), 1.0);
+        Gfx::draw_layout(dc, &l, pad, ((h - l.h) / 2.0).round(), Rgba(1.0, 1.0, 1.0, 0.95));
+    }) {
+        let (cl, ct, cr, _) = s.cells[i];
+        let (l0, _, r0, _) = s.card.rect;
+        let card_w = r0 - l0;
+        let x = ((cl + cr) / 2.0 - surf.w / 2.0).clamp(-(20.0 * sc), card_w - surf.w + 20.0 * sc).round();
+        let y = (ct - surf.h - 4.0 * sc).round();
+        let _ = s.tip.SetBrush(&surf.brush);
+        let _ = s.tip.SetSize(Vector2 { X: surf.w, Y: surf.h });
+        let _ = s.tip.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+        let _ = s.tip.SetOpacity(1.0);
+        s.tip_shown = true;
     }
 }
 
@@ -137,6 +161,14 @@ fn cell_at(s: &State, x: f32, y: f32) -> Option<usize> {
     s.cells.iter().position(|&(a, b, c, d)| cx >= a && cx < c && cy >= b && cy < d)
 }
 
+fn cursor() -> POINT {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = OVERFLOW.with(|m| {
         let Ok(mut guard) = m.try_borrow_mut() else { return false };
@@ -144,7 +176,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if s.card.hwnd != hwnd {
             return false;
         }
-        let (x, y) = (get_x_lparam(lp.0) as f32, get_y_lparam(lp.0) as f32);
+        let (xi, yi) = (get_x_lparam(lp.0), get_y_lparam(lp.0));
+        let (x, y) = (xi as f32, yi as f32);
         let ctrl = wp.0 & 0x0008 != 0; // MK_CONTROL
         match msg {
             WM_MOUSEMOVE => {
@@ -155,22 +188,90 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     s.tracking = true;
                 }
+                // Press and move: drag the icon out (toward the dock).
+                if let Some((i, px0, py0)) = s.press {
+                    let far = (xi - px0).abs().max((yi - py0).abs()) as f32 > 6.0 * s.scale;
+                    if !s.dragging && far && wp.0 & 0x0001 != 0 {
+                        s.dragging = true;
+                        show_tip(s, None);
+                        popup::place(&s.highlight, None);
+                        if let Some(icon) = s.icons[i] {
+                            let sc = s.scale;
+                            crate::ghost::show(&mut s.g, icon, cursor(), sc);
+                        }
+                    }
+                    if s.dragging {
+                        crate::ghost::move_to(cursor());
+                        return true;
+                    }
+                }
                 let c = cell_at(s, x, y);
                 if c != s.hover {
                     s.hover = c;
                     popup::place(&s.highlight, c.map(|i| s.cells[i]));
-                    set_caption(s, c);
+                    unsafe {
+                        if s.tip_shown {
+                            // Already showing tooltips: follow the cursor instantly.
+                            show_tip(s, c);
+                        } else if c.is_some() {
+                            SetTimer(Some(hwnd), TIMER_TIP, 550, None);
+                        }
+                        if c.is_none() {
+                            let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                            show_tip(s, None);
+                        }
+                    }
                 }
                 true
             }
             0x02A3 => {
+                // WM_MOUSELEAVE
                 s.tracking = false;
-                s.hover = None;
-                popup::place(&s.highlight, None);
-                set_caption(s, None);
+                if !s.dragging {
+                    s.hover = None;
+                    popup::place(&s.highlight, None);
+                    show_tip(s, None);
+                }
+                true
+            }
+            WM_TIMER if wp.0 == TIMER_TIP => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_TIP);
+                }
+                let h = s.hover;
+                show_tip(s, h);
+                true
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(i) = cell_at(s, x, y) {
+                    s.press = Some((i, xi, yi));
+                    unsafe { SetCapture(hwnd) };
+                }
+                true
+            }
+            WM_LBUTTONUP if s.dragging => {
+                let pt = cursor();
+                let z = s.drop_zone;
+                let on_dock = pt.x >= z.left && pt.x < z.right && pt.y >= z.top && pt.y < z.bottom;
+                if let (true, Some((i, _, _))) = (on_dock, s.press) {
+                    s.result = Some(Choice { index: i, mouse: TrayMouse::Left, ctrl: false, to_dock: true });
+                    s.done = true;
+                }
+                s.dragging = false;
+                s.press = None;
+                crate::ghost::hide();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 true
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_LBUTTONDBLCLK => {
+                if msg == WM_LBUTTONUP {
+                    s.press = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 let mouse = match msg {
                     WM_LBUTTONUP => TrayMouse::Left,
                     WM_RBUTTONUP => TrayMouse::Right,
@@ -180,7 +281,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (l, t, r, b) = s.card.rect;
                 match cell_at(s, x, y) {
                     Some(i) => {
-                        s.result = Some(Choice { index: i, mouse, ctrl });
+                        s.result = Some(Choice { index: i, mouse, ctrl, to_dock: false });
                         s.done = true;
                     }
                     None if !(x >= l && x < r && y >= t && y < b) => s.done = true,
@@ -197,7 +298,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 true
             }
             WM_ACTIVATE => {
-                if (wp.0 & 0xffff) as u32 == WA_INACTIVE && !s.card.passive {
+                if (wp.0 & 0xffff) as u32 == WA_INACTIVE && !s.card.passive && !s.dragging {
                     s.done = true;
                 }
                 false

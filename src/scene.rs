@@ -565,6 +565,13 @@ impl Scene {
         }
     }
 
+    /// A tray icon being dragged away fades in its slot.
+    pub fn set_dim(&mut self, id: &str, dim: bool) {
+        if let Some(iv) = self.items.get(id) {
+            let _ = iv.sprite.SetOpacity(if dim { 0.3 } else { 1.0 });
+        }
+    }
+
     /// Slightly dimmed at rest, full brightness on hover; instant.
     pub fn set_bright(&mut self, id: &str, bright: bool) {
         if let Some(iv) = self.items.get(id) {

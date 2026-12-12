@@ -82,6 +82,10 @@ impl Settings {
         raw.to_string()
     }
 
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     pub fn find(&self, exe: Option<&str>, uid: u32, guid: Option<u128>) -> Option<&Entry> {
         if let Some(g) = guid {
             if let Some(e) = self.entries.iter().find(|e| e.guid == Some(g)) {

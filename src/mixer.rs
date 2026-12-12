@@ -1,18 +1,20 @@
-//! The volume pop-up: master volume plus a per-app mixer with live level meters, on the
-//! shared pop-up card. Drag a slider (or scroll over a row) to set a level, click a row's
-//! icon to mute it. Core Audio throughout: the default output endpoint for the master
-//! row, one row per audio session (grouped by process) for the apps.
+//! The volume pop-up: a row per app with sound, and "All sound" at the bottom, closest to
+//! the dock's volume icon. Drag a slider or scroll over a row to set a level, click a
+//! row's icon to mute it, the cog opens Sound settings. The row under the cursor "wakes
+//! up" (brighter track, bigger knob) to show what the scroll wheel will change, without
+//! looking like a button.
+//!
+//! Core Audio throughout: the default output endpoint for "All sound", one row per audio
+//! session (grouped by process) for the apps, with live peak meters.
 
 use std::cell::RefCell;
 
 use windows::UI::Composition::SpriteVisual;
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, w};
@@ -61,9 +63,10 @@ struct Row {
     target: Target,
     meter: Option<IAudioMeterInformation>,
     icon_rect: (f32, f32, f32, f32),
-    track: (f32, f32, f32),
-    row_rect: (f32, f32),
+    geo: (f32, f32, f32),
+    span: (f32, f32),
     icon: SpriteVisual,
+    track: SpriteVisual,
     fill: SpriteVisual,
     thumb: SpriteVisual,
     level: SpriteVisual,
@@ -77,9 +80,10 @@ struct State {
     g: Gfx,
     scale: f32,
     rows: Vec<Row>,
+    hover_row: Option<usize>,
     dragging: Option<usize>,
-    footer: (f32, f32),
-    footer_hl: SpriteVisual,
+    cog: (f32, f32, f32, f32),
+    cog_hl: SpriteVisual,
     open_settings: bool,
     done: bool,
     ticks: u32,
@@ -114,17 +118,6 @@ fn device() -> Option<IMMDevice> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()
-    }
-}
-
-fn device_name(dev: &IMMDevice) -> Option<String> {
-    unsafe {
-        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
-        let v = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
-        let p = PropVariantToStringAlloc(&v).ok()?;
-        let s = crate::util::from_pwstr(p);
-        CoTaskMemFree(Some(p.0 as _));
-        Some(s)
     }
 }
 
@@ -163,7 +156,7 @@ fn sessions(dev: &IMMDevice) -> Vec<SessionInfo> {
     out.into_iter().map(|(_, s)| s).collect()
 }
 
-/// Opens the mixer above `anchor`. Returns true if "Sound settings" was chosen.
+/// Opens the mixer above `anchor`. Returns true if the cog (Sound settings) was clicked.
 pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) -> bool {
     let Some(dev) = device() else {
         crate::log!("mixer: no default audio output");
@@ -178,59 +171,56 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) -> bool {
         return false;
     };
     let apps = sessions(&dev);
-    crate::log!("mixer: opening with {} app session(s)", apps.len());
 
     let card_w = px(360.0);
     let pad = px(12.0);
-    let header_h = px(34.0);
     let row_h = px(52.0);
-    let footer_h = px(36.0);
-    let card_h = header_h + row_h + if apps.is_empty() { 0.0 } else { px(9.0) + row_h * apps.len() as f32 } + px(9.0) + footer_h + px(4.0);
+    let sep = px(9.0);
+    let top = px(4.0);
+    let apps_h = if apps.is_empty() { 0.0 } else { row_h * apps.len() as f32 + sep };
+    let card_h = top + apps_h + row_h + px(4.0);
     let Some(card) = popup::open(g, w!("RustDockMixer"), Some(wndproc), card_w, card_h, anchor, s, mon) else { return false };
     let content = card.content.clone();
 
-    // Header: "Volume" and the output device.
-    if let Some(l) = g.layout("Volume", 13.0 * s, true, 0, card_w) {
-        if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 1.0))) {
-            let _ = popup::sprite(g, &content, &surf, pad, (header_h - surf.h) / 2.0 + px(2.0));
-        }
-    }
-    if let Some(name) = device_name(&dev) {
-        if let Some(l) = g.layout(&name, 11.5 * s, false, 0, card_w * 0.6) {
-            if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.55))) {
-                let _ = popup::sprite(g, &content, &surf, card_w - pad - surf.w, (header_h - surf.h) / 2.0 + px(2.0));
-            }
-        }
-    }
-
     let mut rows = Vec::new();
-    let mut y = header_h;
-    let master_name = "All sound".to_string();
-    if let Some(r) = make_row(g, &content, Target::Master(master_vol), master_meter, &master_name, None, y, card_w, s) {
+    let mut y = top;
+    for a in apps {
+        if let Some(r) = make_row(g, &content, Target::App(a.volume), a.meter, &a.name, a.exe.as_deref(), y, card_w, s) {
+            rows.push(r);
+        }
+        y += row_h;
+    }
+    if !rows.is_empty() {
+        let _ = popup::solid(g, &content, Rgba(1.0, 1.0, 1.0, 0.08), pad, y + px(4.0), card_w - pad * 2.0, 1.0, 0.0);
+        y += sep;
+    }
+    // "All sound" last: right above the dock's volume icon.
+    if let Some(r) = make_row(g, &content, Target::Master(master_vol), master_meter, "All sound", None, y, card_w, s) {
         rows.push(r);
     }
-    y += row_h;
-    if !apps.is_empty() {
-        let _ = popup::solid(g, &content, Rgba(1.0, 1.0, 1.0, 0.08), pad, y + px(4.0), card_w - pad * 2.0, 1.0, 0.0);
-        y += px(9.0);
-        for a in apps {
-            if let Some(r) = make_row(g, &content, Target::App(a.volume), a.meter, &a.name, a.exe.as_deref(), y, card_w, s) {
-                rows.push(r);
-            }
-            y += row_h;
-        }
+    // The cog (Sound settings) at the right end of the "All sound" row.
+    let cog_sz = px(28.0);
+    let cog_x = card_w - pad - cog_sz + px(4.0);
+    let cog_y = y + px(34.0) - cog_sz / 2.0;
+    let cog_hl = popup::highlight(g, &content, s).ok();
+    if let Some(surf) = g.text("\u{E713}", 14.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.8)) {
+        let _ = popup::sprite(g, &content, &surf, cog_x + (cog_sz - surf.w) / 2.0, cog_y + (cog_sz - surf.h) / 2.0);
     }
-    let _ = popup::solid(g, &content, Rgba(1.0, 1.0, 1.0, 0.08), pad, y + px(4.0), card_w - pad * 2.0, 1.0, 0.0);
-    y += px(9.0);
-    let footer_hl = popup::highlight(g, &content, s).ok();
-    if let Some(l) = g.layout("Sound settings", 12.5 * s, false, 0, card_w) {
-        if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.85))) {
-            let _ = popup::sprite(g, &content, &surf, pad + px(4.0), y + (footer_h - surf.h) / 2.0);
-        }
-    }
-    let Some(footer_hl) = footer_hl else { return false };
+    let Some(cog_hl) = cog_hl else { return false };
     let hwnd = card.hwnd;
-    let mut state = State { card, g: g.clone(), scale: s, rows, dragging: None, footer: (y, y + footer_h), footer_hl, open_settings: false, done: false, ticks: 0 };
+    let mut state = State {
+        card,
+        g: g.clone(),
+        scale: s,
+        rows,
+        hover_row: None,
+        dragging: None,
+        cog: (cog_x, cog_y, cog_x + cog_sz, cog_y + cog_sz),
+        cog_hl,
+        open_settings: false,
+        done: false,
+        ticks: 0,
+    };
     for i in 0..state.rows.len() {
         refresh_row(&mut state, i, true);
     }
@@ -268,7 +258,7 @@ fn make_row(
         None => g.c.CreateSpriteVisual().ok()?,
     };
     let x0 = pad + px(36.0);
-    let x1 = card_w - pad - px(46.0);
+    let x1 = card_w - pad - px(78.0);
     if let Some(l) = g.layout(name, 12.0 * s, false, 0, x1 - x0) {
         if let Some(surf) = g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.8))) {
             let _ = popup::sprite(g, parent, &surf, x0 - 1.0, top + px(7.0));
@@ -276,20 +266,24 @@ fn make_row(
     }
     let ty = top + px(34.0);
     let th = px(4.0);
-    let _ = popup::solid(g, parent, Rgba(1.0, 1.0, 1.0, 0.18), x0, ty - th / 2.0, x1 - x0, th, th / 2.0);
+    let track = popup::solid(g, parent, Rgba(1.0, 1.0, 1.0, 1.0), x0, ty - th / 2.0, x1 - x0, th, th / 2.0).ok()?;
+    track.SetOpacity(0.18).ok()?;
     let fill = popup::solid(g, parent, ACCENT, x0, ty - th / 2.0, 0.0, th, th / 2.0).ok()?;
     let level = popup::solid(g, parent, Rgba(1.0, 1.0, 1.0, 0.35), x0, ty + px(5.0), 0.0, px(2.0), px(1.0)).ok()?;
     let knob = px(14.0);
     let thumb = popup::solid(g, parent, Rgba(1.0, 1.0, 1.0, 1.0), x0 - knob / 2.0, ty - knob / 2.0, knob, knob, knob / 2.0).ok()?;
+    thumb.SetCenterPoint(Vector3 { X: knob / 2.0, Y: knob / 2.0, Z: 0.0 }).ok()?;
     let pct = g.c.CreateSpriteVisual().ok()?;
+    pct.SetOpacity(0.75).ok()?;
     parent.Children().ok()?.InsertAtTop(&pct).ok()?;
     Some(Row {
         target,
         meter,
         icon_rect: (icon_x - px(4.0), icon_y - px(4.0), icon_x + icon_sz + px(4.0), icon_y + icon_sz + px(4.0)),
-        track: (x0, x1, ty),
-        row_rect: (top, top + px(52.0)),
+        geo: (x0, x1, ty),
+        span: (top, top + px(52.0)),
         icon,
+        track,
         fill,
         thumb,
         level,
@@ -299,7 +293,21 @@ fn make_row(
     })
 }
 
-/// Re-reads a row's level and mute state and updates its visuals if they changed.
+/// The row under the cursor wakes up: brighter track and number, slightly bigger knob.
+fn set_hover_row(s: &mut State, idx: Option<usize>) {
+    if idx == s.hover_row {
+        return;
+    }
+    for (i, r) in s.rows.iter().enumerate() {
+        let on = Some(i) == idx;
+        let _ = r.track.SetOpacity(if on { 0.34 } else { 0.18 });
+        let k = if on { 1.18 } else { 1.0 };
+        let _ = r.thumb.SetScale(Vector3 { X: k, Y: k, Z: 1.0 });
+        let _ = r.pct.SetOpacity(if on { 1.0 } else { 0.75 });
+    }
+    s.hover_row = idx;
+}
+
 fn refresh_row(s: &mut State, i: usize, force: bool) {
     let (v, m) = s.rows[i].target.read();
     let r = &s.rows[i];
@@ -313,11 +321,11 @@ fn apply(s: &mut State, i: usize, v: f32, m: bool) {
     let sc = s.scale;
     let px = |x: f32| (x * sc).round();
     let pct_text = format!("{}", (v * 100.0).round() as u32);
-    let pct_surf = s.g.layout(&pct_text, 12.0 * sc, false, 0, 200.0).and_then(|l| s.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 0.85))));
+    let pct_surf = s.g.layout(&pct_text, 12.0 * sc, false, 0, 200.0).and_then(|l| s.g.surface(l.w + 2.0, l.h, |dc| Gfx::draw_layout(dc, &l, 1.0, 0.0, Rgba(1.0, 1.0, 1.0, 1.0))));
     let r = &mut s.rows[i];
     r.value = v;
     r.muted = m;
-    let (x0, x1, ty) = r.track;
+    let (x0, x1, ty) = r.geo;
     let w = (x1 - x0) * v.clamp(0.0, 1.0);
     let knob = px(14.0);
     let _ = r.fill.SetSize(Vector2 { X: w, Y: px(4.0) });
@@ -327,12 +335,12 @@ fn apply(s: &mut State, i: usize, v: f32, m: bool) {
     if let Some(surf) = pct_surf {
         let _ = r.pct.SetBrush(&surf.brush);
         let _ = r.pct.SetSize(Vector2 { X: surf.w, Y: surf.h });
-        let _ = r.pct.SetOffset(Vector3 { X: (x1 + px(34.0) - surf.w).round(), Y: (ty - surf.h / 2.0).round(), Z: 0.0 });
+        let _ = r.pct.SetOffset(Vector3 { X: (x1 + px(40.0) - surf.w).round(), Y: (ty - surf.h / 2.0).round(), Z: 0.0 });
     }
 }
 
 fn set_from_x(s: &mut State, i: usize, x: f32) {
-    let (x0, x1, _) = s.rows[i].track;
+    let (x0, x1, _) = s.rows[i].geo;
     let v = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
     s.rows[i].target.set(v);
     let m = if v > 0.0 && s.rows[i].muted {
@@ -342,6 +350,10 @@ fn set_from_x(s: &mut State, i: usize, x: f32) {
         s.rows[i].muted
     };
     apply(s, i, v, m);
+}
+
+fn row_at(s: &State, y: f32) -> Option<usize> {
+    s.rows.iter().position(|r| y >= r.span.0 && y < r.span.1)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -356,15 +368,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let inside = x >= 0.0 && x < r - l && y >= 0.0 && y < b - t;
         let sc = s.scale;
         let px = |v: f32| (v * sc).round();
-        let on_track = |s: &State, x: f32, y: f32| {
+        let on_cog = |s: &State| x >= s.cog.0 && x < s.cog.2 && y >= s.cog.1 && y < s.cog.3;
+        let on_track = |s: &State| {
             s.rows.iter().position(|row| {
-                let (x0, x1, ty) = row.track;
+                let (x0, x1, ty) = row.geo;
                 x >= x0 - px(10.0) && x <= x1 + px(10.0) && (y - ty).abs() <= px(12.0)
             })
         };
         match msg {
             WM_LBUTTONDOWN => {
-                if let Some(i) = on_track(s, x, y) {
+                if on_cog(s) {
+                    s.open_settings = true;
+                    s.done = true;
+                } else if let Some(i) = on_track(s) {
                     s.dragging = Some(i);
                     set_from_x(s, i, x);
                     unsafe { SetCapture(hwnd) };
@@ -376,9 +392,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.rows[i].target.set_mute(m);
                     let v = s.rows[i].value;
                     apply(s, i, v, m);
-                } else if inside && y >= s.footer.0 && y < s.footer.1 {
-                    s.open_settings = true;
-                    s.done = true;
                 } else if !inside {
                     s.done = true;
                 }
@@ -388,9 +401,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(i) = s.dragging {
                     set_from_x(s, i, x);
                 } else {
-                    let on_footer = inside && y >= s.footer.0 && y < s.footer.1;
-                    let w = r - l;
-                    popup::place(&s.footer_hl, on_footer.then(|| (px(4.0), s.footer.0, w - px(4.0), s.footer.1)));
+                    let row = if inside { row_at(s, y) } else { None };
+                    set_hover_row(s, row);
+                    let c = on_cog(s);
+                    popup::place(&s.cog_hl, c.then_some(s.cog));
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                }
+                true
+            }
+            0x02A3 => {
+                // WM_MOUSELEAVE
+                if s.dragging.is_none() {
+                    set_hover_row(s, None);
+                    popup::place(&s.cog_hl, None);
                 }
                 true
             }
@@ -407,8 +433,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut pt);
                 }
-                let (cy, _) = (pt.y as f32 - t, ());
-                if let Some(i) = s.rows.iter().position(|row| cy >= row.row_rect.0 && cy < row.row_rect.1) {
+                if let Some(i) = row_at(s, pt.y as f32 - t) {
                     let notches = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
                     let v = (s.rows[i].value + 0.02 * notches).clamp(0.0, 1.0);
                     s.rows[i].target.set(v);
@@ -424,7 +449,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let peak = s.rows[i].meter.as_ref().and_then(|m| unsafe { m.GetPeakValue().ok() }).unwrap_or(0.0);
                     {
                         let row = &s.rows[i];
-                        let (x0, x1, _) = row.track;
+                        let (x0, x1, _) = row.geo;
                         let w = (x1 - x0) * peak.clamp(0.0, 1.0) * if row.muted { 0.0 } else { 1.0 };
                         let _ = row.level.SetSize(Vector2 { X: w.round(), Y: px(2.0) });
                     }

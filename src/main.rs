@@ -8,11 +8,13 @@
 
 mod dock;
 mod gfx;
+mod ghost;
 mod menu;
 mod mixer;
 mod overflow;
 mod pins;
 mod popup;
+mod preview;
 mod scene;
 mod status;
 mod taskbar;
@@ -69,8 +71,9 @@ fn main() {
             Some("overflow") => 1,
             Some("mixer") => 2,
             Some("menu") => 3,
+            Some("preview") => 4,
             _ => {
-                println!("--poke overflow|mixer|menu");
+                println!("--poke overflow|mixer|menu|preview");
                 return;
             }
         };

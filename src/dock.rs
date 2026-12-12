@@ -51,6 +51,8 @@ const TIMER_REBROADCAST: usize = 12;
 const TIMER_INPUT_RETRY: usize = 13;
 const TIMER_RELAYOUT: usize = 14;
 const TIMER_LABEL_HIDE: usize = 15;
+const TIMER_PREVIEW_SHOW: usize = 16;
+const TIMER_PREVIEW_HIDE: usize = 17;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -111,12 +113,14 @@ enum Kind {
     Clock,
 }
 
-/// An app icon being dragged to a new place.
+/// An app icon being dragged to a new place, or a tray icon being dragged to the overflow.
 struct Drag {
     id: String,
     app: usize,
     start_x: i32,
+    start_y: i32,
     active: bool,
+    tray: Option<IconKey>,
 }
 
 struct Item {
@@ -227,6 +231,11 @@ struct Dock {
     placement_override: HashMap<IconKey, bool>,
     slow_ticks: u32,
     poke_msg: u32,
+    /// Missing-icon recovery: attempts per process, and a pid -> exe cache.
+    recover_attempts: HashMap<u32, (u32, Option<std::time::Instant>)>,
+    pid_exe: HashMap<u32, Option<String>>,
+    /// The app (index) the preview logic last saw hovered, to act on transitions only.
+    preview_hover: Option<usize>,
     flashing: HashSet<isize>,
     foreground: HWND,
     status: status::Shared,
@@ -318,6 +327,9 @@ pub fn run(opts: Options) {
             placement_override: HashMap::new(),
             slow_ticks: 0,
             poke_msg: RegisterWindowMessageW(w!("RustDockPoke")),
+            recover_attempts: HashMap::new(),
+            pid_exe: HashMap::new(),
+            preview_hover: None,
             flashing: HashSet::new(),
             foreground: GetForegroundWindow(),
             status,
@@ -516,6 +528,9 @@ fn shell_open(target: &str) {
 
 /// Runs an action outside the DOCK borrow: menus and ShellExecute pump messages.
 fn perform(hwnd: HWND, action: Action) {
+    if matches!(action, Action::Menu(..) | Action::Overflow(_) | Action::Mixer(_) | Action::TrayPlacement(..)) {
+        crate::preview::hide();
+    }
     match action {
         Action::None => {}
         Action::Redraw => {
@@ -535,13 +550,16 @@ fn perform(hwnd: HWND, action: Action) {
                 return;
             };
             let gap = (6.0 * scale).round() as i32;
-            if let Some(c) = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon) {
+            let drop_zone = with_dock(|d| d.win).unwrap_or_default();
+            if let Some(c) = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon, drop_zone) {
                 let icon = &icons[c.index];
                 let mut cursor = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
                 }
-                if c.ctrl && c.mouse == TrayMouse::Right {
+                if c.to_dock {
+                    with_dock(|d| d.set_promoted(icon.key, true));
+                } else if c.ctrl && c.mouse == TrayMouse::Right {
                     perform(hwnd, Action::TrayPlacement(icon.key, false, cursor));
                 } else {
                     tray::send_mouse(icon.key, c.mouse, cursor);
@@ -753,6 +771,7 @@ impl Dock {
             self.signature = sig;
             self.layout();
             self.redraw();
+            self.refresh_preview();
         }
     }
 
@@ -885,6 +904,68 @@ impl Dock {
             }
             self.layout();
             self.redraw();
+        }
+    }
+
+    /// Icons Windows knows (NotifyIconSettings) whose app is running but never registered
+    /// with us, because it answered while explorer's tray was first in line. Ask those
+    /// apps, through all their windows (message-only ones included), to re-add. Only apps
+    /// running for 30 s or more, at most three times each, 30 s apart.
+    fn recover_missing_icons(&mut self) {
+        let have: HashSet<String> = tray::icons().iter().filter_map(|i| i.exe.as_ref().map(|e| e.to_lowercase())).collect();
+        let wanted: HashSet<String> = self
+            .traycfg
+            .entries()
+            .iter()
+            .map(|e| e.exe.clone())
+            .filter(|e| !have.contains(e) && !e.ends_with("\\explorer.exe"))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let mut by_pid: HashMap<u32, Vec<HWND>> = HashMap::new();
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+            let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
+            v.push(h);
+            windows::core::BOOL(1)
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize));
+            let mut after: Option<HWND> = None;
+            while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), after, PCWSTR::null(), PCWSTR::null()) {
+                if h.is_invalid() {
+                    break;
+                }
+                all.push(h);
+                after = Some(h);
+            }
+        }
+        for h in all {
+            by_pid.entry(crate::util::window_pid(h)).or_default().push(h);
+        }
+        if self.pid_exe.len() > 4000 {
+            self.pid_exe.clear();
+        }
+        let own = std::process::id();
+        for (pid, wins) in by_pid {
+            if pid == 0 || pid == own {
+                continue;
+            }
+            let exe = self.pid_exe.entry(pid).or_insert_with(|| crate::util::process_path(pid).map(|e| e.to_lowercase())).clone();
+            let Some(exe) = exe.filter(|e| wanted.contains(e)) else { continue };
+            if crate::util::process_age_secs(pid).unwrap_or(0) < 30 {
+                continue;
+            }
+            // (No "Instant::now() - 1h" sentinel: that panics when Windows has been up for
+            // less than an hour.)
+            let entry = self.recover_attempts.entry(pid).or_insert((0, None));
+            if entry.0 >= 3 || entry.1.is_some_and(|t| t.elapsed().as_secs() < 30) {
+                continue;
+            }
+            *entry = (entry.0 + 1, Some(std::time::Instant::now()));
+            tray::send_taskbar_created_to(&wins);
+            log!("tray: asked {} (pid {pid}) to re-add its icon (attempt {})", crate::util::file_name(&exe), entry.0);
         }
     }
 
@@ -1028,6 +1109,39 @@ impl Dock {
         self.scene.set_scales(&scales);
         // Start never moves: it only brightens.
         self.scene.set_bright("start", hovered == Some(Kind::Start));
+        // Window previews: after a short dwell on an app with windows; instantly when
+        // moving between apps while one is open; hidden shortly after leaving (with a
+        // grace period, so the cursor can travel up into the preview).
+        let app_with_windows = match hovered {
+            Some(Kind::App(i)) if !self.apps[i].windows.is_empty() && self.drag.is_none() => Some(i),
+            _ => None,
+        };
+        // Only act on changes: redraws (the clock, a title) call this with the same hover.
+        let changed = app_with_windows != self.preview_hover;
+        self.preview_hover = app_with_windows;
+        unsafe {
+            match app_with_windows {
+                Some(i) => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE);
+                    if crate::preview::is_visible() {
+                        if let Some(item) = idx {
+                            self.show_preview(i, item);
+                        }
+                    } else if changed {
+                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW, 450, None);
+                    }
+                }
+                None if changed => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW_SHOW);
+                    if crate::preview::is_visible() {
+                        SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, 220, None);
+                    }
+                }
+                None => {}
+            }
+        }
+        // The preview shows titles itself; no label on top of it.
+        let label = if app_with_windows.is_some() && crate::preview::is_visible() { None } else { label };
         let (cx, hl) = match idx.and_then(|i| self.items.get(i)) {
             Some(it) => {
                 let hl = match it.kind {
@@ -1053,6 +1167,34 @@ impl Dock {
                 // The label is already gone; drop the window right after.
                 SetTimer(Some(self.hwnd), TIMER_LABEL_HIDE, 30, None);
             }
+        }
+    }
+
+    fn show_preview(&mut self, app: usize, item: usize) {
+        let a = &self.apps[app];
+        let tiles: Vec<crate::preview::WinTile> = a
+            .windows
+            .iter()
+            .map(|w| crate::preview::WinTile { hwnd: w.hwnd, title: w.title.clone(), minimized: w.minimized, elsewhere: w.other_desktop })
+            .collect();
+        let anchor = self.screen_anchor(item);
+        let (id, name) = (a.id.clone(), a.name.clone());
+        crate::preview::show(&mut self.scene.g, self.hwnd, &id, &name, &tiles, anchor, self.scale, self.mon);
+        // The label would sit right where the preview is.
+        let band_w = (self.win.right - self.win.left) as f32;
+        self.scene.set_label(None, 0.0, band_w);
+    }
+
+    /// Keeps an open preview in step with the app's windows (closed, opened, retitled).
+    fn refresh_preview(&mut self) {
+        let Some(cur) = crate::preview::current_app() else { return };
+        let found = self.apps.iter().position(|a| a.id == cur).and_then(|i| {
+            let item = self.items.iter().position(|it| it.kind == Kind::App(i))?;
+            (!self.apps[i].windows.is_empty()).then_some((i, item))
+        });
+        match found {
+            Some((i, item)) => self.show_preview(i, item),
+            None => crate::preview::hide(),
         }
     }
 
@@ -1127,12 +1269,17 @@ impl Dock {
 
     fn on_press(&mut self, x: i32, y: i32, left: bool) {
         self.release();
+        crate::preview::hide();
         let hit = self.hit(x, y);
         if let Some(id) = hit.and_then(|i| self.item_id(i)) {
             self.scene.press(&id, true);
-            // A left press on an app icon may turn into a drag.
-            if let (true, Some(Kind::App(app))) = (left, hit.map(|i| self.items[i].kind.clone())) {
-                self.drag = Some(Drag { id: id.clone(), app, start_x: x, active: false });
+            // A left press on an app or tray icon may turn into a drag.
+            match (left, hit.map(|i| self.items[i].kind.clone())) {
+                (true, Some(Kind::App(app))) => self.drag = Some(Drag { id: id.clone(), app, start_x: x, start_y: y, active: false, tray: None }),
+                (true, Some(Kind::Tray(k))) => {
+                    self.drag = Some(Drag { id: id.clone(), app: usize::MAX, start_x: x, start_y: y, active: false, tray: Some(k) })
+                }
+                _ => {}
             }
             self.pressed = Some(id);
             // Keep getting mouse input until the button comes up, even off the dock.
@@ -1143,14 +1290,46 @@ impl Dock {
     /// Moves a dragged app icon: past a few pixels it lifts and follows the cursor, and
     /// the others make room as it crosses their slots (within its group: pinned apps
     /// among pins, running apps among running apps).
-    fn on_drag_move(&mut self, x: i32) {
+    fn on_drag_move(&mut self, x: i32, y: i32) {
         let Some(d) = self.drag.as_mut() else { return };
+        // Tray icons: a ghost follows the cursor; dropping it on the chevron or above the
+        // dock sends the icon to the overflow.
+        if let Some(key) = d.tray {
+            let threshold = (6.0 * self.scale) as i32;
+            if !d.active {
+                if (x - d.start_x).abs().max((y - d.start_y).abs()) < threshold {
+                    return;
+                }
+                d.active = true;
+                let id = d.id.clone();
+                self.pressed = None;
+                self.scene.press(&id, false);
+                self.scene.set_dim(&id, true);
+                self.hover = None;
+                self.update_hover(None);
+                if let Some(icon) = tray::icons().into_iter().find(|i| i.key == key).and_then(|i| i.hicon) {
+                    let mut pt = POINT::default();
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    let scale = self.scale;
+                    crate::ghost::show(&mut self.scene.g, icon, pt, scale);
+                }
+            }
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            crate::ghost::move_to(pt);
+            return;
+        }
         if !d.active {
             if (x - d.start_x).abs() < (6.0 * self.scale) as i32 {
                 return;
             }
             d.active = true;
             let id = d.id.clone();
+            crate::preview::hide();
             self.pressed = None;
             self.scene.press(&id, false);
             self.scene.drag_move(x as f32);
@@ -1195,6 +1374,23 @@ impl Dock {
         if !d.active {
             return false;
         }
+        if let Some(key) = d.tray {
+            crate::ghost::hide();
+            self.scene.set_dim(&d.id, false);
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ReleaseCapture();
+            }
+            let on_chevron = self.items.iter().find(|i| i.kind == Kind::Overflow).is_some_and(|i| {
+                let (l, r) = (self.win.left as f32 + i.l, self.win.left as f32 + i.r);
+                (pt.x as f32) >= l - 4.0 && (pt.x as f32) < r + 4.0 && pt.y >= self.win.top
+            });
+            if on_chevron || pt.y < self.win.top {
+                self.set_promoted(key, false);
+            }
+            return true;
+        }
         self.scene.drag_end(&d.id);
         if self.apps.get(d.app).is_some_and(|a| a.pin.is_some()) {
             pins::save(&self.pins);
@@ -1219,6 +1415,9 @@ impl Dock {
         self.scene.set_light(None);
         self.hover = None;
         self.update_hover(None);
+        if crate::preview::is_visible() {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_PREVIEW_HIDE, 220, None) };
+        }
     }
 
     fn on_click(&mut self, x: i32, y: i32, button: u32, wheel: i32) -> Action {
@@ -1475,6 +1674,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             d.traycfg.reload();
                             let after: Vec<bool> = tray::icons().iter().map(|i| d.is_promoted(i)).collect();
                             relayout |= before != after;
+                            d.recover_missing_icons();
                         }
                         if relayout {
                             d.layout();
@@ -1502,6 +1702,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                 }
+                TIMER_PREVIEW_SHOW => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_SHOW);
+                    }
+                    with_dock(|d| {
+                        if let Some(idx) = d.hover {
+                            if let Some(Kind::App(i)) = d.items.get(idx).map(|it| it.kind.clone()) {
+                                if !d.apps[i].windows.is_empty() && d.drag.is_none() && !menu::is_open() {
+                                    d.show_preview(i, idx);
+                                }
+                            }
+                        }
+                    });
+                }
+                TIMER_PREVIEW_HIDE => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_HIDE);
+                    }
+                    with_dock(|d| {
+                        let on_app = d.hover.and_then(|i| d.items.get(i)).is_some_and(|it| matches!(it.kind, Kind::App(_)));
+                        if !crate::preview::cursor_inside() && !on_app {
+                            crate::preview::hide();
+                        }
+                    });
+                }
                 TIMER_LABEL_HIDE => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_LABEL_HIDE);
@@ -1526,6 +1751,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => {}
             }
+            return LRESULT(0);
+        }
+        crate::preview::WM_APP_PREVIEW_LEFT => {
+            unsafe { SetTimer(Some(hwnd), TIMER_PREVIEW_HIDE, 220, None) };
             return LRESULT(0);
         }
         tray::WM_APP_TRAY_CHANGED | status::WM_APP_STATUS => {
@@ -1575,8 +1804,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => with_dock(|d| {
             if d.drag.is_some() && wp.0 & 0x0001 != 0 {
-                // MK_LBUTTON held: a press on an app icon that may be (or is) a drag.
-                d.on_drag_move(get_x_lparam(lp.0));
+                // MK_LBUTTON held: a press on an app or tray icon that may be (or is) a drag.
+                d.on_drag_move(get_x_lparam(lp.0), get_y_lparam(lp.0));
                 if d.drag.as_ref().is_some_and(|g| g.active) {
                     return Action::None;
                 }
@@ -1630,7 +1859,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     d.scene.press(&id, false);
                 }
                 if let Some(drag) = d.drag.take() {
-                    if drag.active {
+                    if drag.active && drag.tray.is_some() {
+                        crate::ghost::hide();
+                        d.scene.set_dim(&drag.id, false);
+                    } else if drag.active {
                         d.scene.drag_end(&drag.id);
                         if d.apps.get(drag.app).is_some_and(|a| a.pin.is_some()) {
                             pins::save(&d.pins);
@@ -1686,6 +1918,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (shellhook, created, poke) = with_dock(|d| (d.shellhook_msg, d.taskbar_created_msg, d.poke_msg)).unwrap_or((0, 0, 0));
             if m != 0 && m == poke && !menu::is_open() {
                 // --poke: open a pop-up without taking focus, for screenshots.
+                if wp.0 == 4 {
+                    // Preview of the first app with several windows (or any windows).
+                    with_dock(|d| {
+                        let pick = (0..d.apps.len())
+                            .max_by_key(|&i| d.apps[i].windows.len())
+                            .filter(|&i| !d.apps[i].windows.is_empty());
+                        log!("dock: poke preview -> {:?}", pick.map(|i| d.apps[i].name.clone()));
+                        if let Some(i) = pick {
+                            if let Some(item) = d.items.iter().position(|it| it.kind == Kind::App(i)) {
+                                d.show_preview(i, item);
+                                unsafe { SetTimer(Some(hwnd), TIMER_PREVIEW_HIDE, 3500, None) };
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 let action = with_dock(|d| {
                     let find = |k: &Kind| d.items.iter().position(|i| &i.kind == k).map(|i| d.screen_anchor(i));
                     match wp.0 {

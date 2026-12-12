@@ -33,6 +33,7 @@ use crate::util::{from_wide, hwnd_from_u32, makelong, process_path, window_pid};
 
 pub const WM_APP_TRAY_CHANGED: u32 = WM_APP + 2;
 const TIMER_TOPMOST: usize = 1;
+const TIMER_FIRST_BROADCAST: usize = 2;
 const SHELLTRAYDATA_SIGNATURE: u32 = 0x3475_3423;
 
 /// NOTIFYICONDATAW as Shell_NotifyIcon transmits it: handles are always 32 bits wide, so
@@ -295,7 +296,10 @@ pub fn start(notify: HWND, host_rect: RECT, broadcast: bool) -> Option<HWND> {
         log!("tray: fake Shell_TrayWnd={:x}, FindWindow now returns {:x} ({})", hwnd.0 as usize, found.0 as usize, if found == hwnd { "ours" } else { "NOT ours" });
         if broadcast {
             log!("tray: ITaskbarList::HrInit check with ours first: {:?}", taskbarlist_check());
-            broadcast_taskbar_created();
+            // Not right away: explorer re-shows its taskbar once or twice just after we hide
+            // it, which puts its tray first in line again, and apps answering then
+            // register with explorer instead (that lost half the icons once).
+            SetTimer(Some(hwnd), TIMER_FIRST_BROADCAST, 1500, None);
         }
         Some(hwnd)
     }
@@ -685,6 +689,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LAST_RESYNC.store(now_ms(), Ordering::Relaxed);
                 resync_known_icons();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_FIRST_BROADCAST => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_FIRST_BROADCAST);
+            }
+            reassert_topmost();
+            broadcast_taskbar_created();
             LRESULT(0)
         }
         WM_COMMAND | WM_SYSCOMMAND => forward(msg, wp, lp),

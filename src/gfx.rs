@@ -147,6 +147,15 @@ impl Gfx {
         Ok((t, root))
     }
 
+    /// Like `target`, but the visuals render *below* the window's own content. DWM window
+    /// thumbnails count as that content, so a card drawn this way sits underneath them.
+    pub fn target_below(&self, hwnd: HWND) -> Result<(DesktopWindowTarget, ContainerVisual)> {
+        let t = unsafe { self.c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
+        let root = self.c.CreateContainerVisual()?;
+        t.SetRoot(&root)?;
+        Ok((t, root))
+    }
+
     /// A w×h surface drawn once with Direct2D.
     pub fn surface(&self, w: f32, h: f32, draw: impl FnOnce(&ID2D1DeviceContext)) -> Option<Surface> {
         let (wi, hi) = (w.ceil().max(1.0), h.ceil().max(1.0));
