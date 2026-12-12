@@ -1,17 +1,18 @@
-//! The calendar pop-up above the clock, in the mixer's style: today's full date at the top
-//! (click it to come back to this month), the month with up/down arrows, and a month grid
-//! that always has six rows, so the card never changes height. Weekday names and the first
-//! day of the week come from the user's Windows locale; today is an accent-filled circle.
+//! The calendar pop-up above the clock, in the mixer's style, as two cards: a Notifications
+//! tile on top (it opens Windows' notification center, and shows how many notifications are
+//! unread), and the month below: its name (click it to come back to today) with up/down
+//! arrows, and a grid that always has six rows, so the card never changes height. Weekday
+//! names and the first day of the week come from the user's Windows locale; today is an
+//! accent-filled circle. Today's date itself is on the dock's clock, right below.
 //!
 //! The wheel, the arrows, PageUp/PageDown and the arrow keys move between months, with a
-//! short slide; Home comes back to today. Windows' notification center stays reachable from
-//! the clock's right-click menu (and Win+N).
+//! short slide; Home comes back to today.
 
 use std::cell::RefCell;
 
 use windows::UI::Composition::{ContainerVisual, SpriteVisual};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::{DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SSHORTESTDAYNAME1};
+use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SSHORTESTDAYNAME1};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -24,16 +25,37 @@ use crate::util::{from_wide, get_x_lparam, get_y_lparam};
 
 const CELL: f32 = 40.0;
 const PAD: f32 = 12.0;
-const TITLE_H: f32 = 44.0;
-const MONTH_H: f32 = 40.0;
+/// The Notifications tile, and the gap between it and the month card.
+const NOTIF_H: f32 = 48.0;
+const STACK_GAP: f32 = 8.0;
+const MONTH_H: f32 = 48.0;
 const WEEKDAYS_H: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Spot {
-    Title,
+    Notifications,
+    Month,
     Up,
     Down,
     Day(usize),
+}
+
+/// Unread notifications, as the shell publishes them in the WNF state WNF_SHEL_NOTIFICATIONS
+/// (0x0D83063EA3BC1035): a 32-bit count. Undocumented: it read 0 with no unread notifications
+/// (measured on Windows 11, 2026-12-12); that it counts up is unverified, so the count shows
+/// only when it's above zero, and each value read is logged.
+fn unread_notifications() -> Option<u32> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type QueryFn = unsafe extern "system" fn(*const u64, *const core::ffi::c_void, *const core::ffi::c_void, *mut u32, *mut core::ffi::c_void, *mut u32) -> i32;
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let f: QueryFn = std::mem::transmute(GetProcAddress(ntdll, windows::core::s!("NtQueryWnfStateData"))?);
+        let name: u64 = 0x0D83_063E_A3BC_1035;
+        let (mut stamp, mut value, mut size) = (0u32, 0u32, 4u32);
+        let status = f(&name, std::ptr::null(), std::ptr::null(), &mut stamp, &mut value as *mut u32 as *mut _, &mut size);
+        crate::log!("calendar: unread notifications {value} (status {status:#x}, stamp {stamp})");
+        (status == 0 && size == 4).then_some(value)
+    }
 }
 
 struct State {
@@ -47,10 +69,13 @@ struct State {
     today: (i32, u32, u32),
     first_dow: u32,
     // Layout, in card coordinates.
-    title: (f32, f32, f32, f32),
+    notif: (f32, f32, f32, f32),
+    month_rect: (f32, f32, f32, f32),
     up: (f32, f32, f32, f32),
     down: (f32, f32, f32, f32),
     grid_top: f32,
+    /// The Notifications tile was clicked: open Windows' center once the pop-up is gone.
+    open_notifications: bool,
     // Visuals.
     highlight: SpriteVisual,
     day_hover: SpriteVisual,
@@ -135,26 +160,47 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
 
     let (pad, cell) = (px(PAD), px(CELL));
     let card_w = pad * 2.0 + cell * 7.0;
-    let title = (pad - px(4.0), px(6.0), card_w - pad + px(4.0), px(TITLE_H) - px(4.0));
-    let month_top = px(TITLE_H) + 1.0;
+    let notif_h = px(NOTIF_H);
+    let inset = px(4.0);
+    let notif = (inset, inset, card_w - inset, notif_h - inset);
+    // The month card, below the tile.
+    let month_top = notif_h + px(STACK_GAP);
     let btn = px(32.0);
     let btn_t = month_top + (px(MONTH_H) - btn) / 2.0;
-    let down = (card_w - pad - btn, btn_t, card_w - pad, btn_t + btn);
-    let up = (down.0 - btn - px(4.0), btn_t, down.0 - px(4.0), btn_t + btn);
-    let weekdays_top = month_top + px(MONTH_H);
+    let down = (card_w - pad - btn + px(6.0), btn_t, card_w - pad + px(6.0), btn_t + btn);
+    let up = (down.0 - btn - px(2.0), btn_t, down.0 - px(2.0), btn_t + btn);
+    let weekdays_top = month_top + px(MONTH_H) - px(6.0);
     let grid_top = weekdays_top + px(WEEKDAYS_H);
-    let card_h = grid_top + cell * 6.0 + px(10.0);
+    let month_h = grid_top - month_top + cell * 6.0 + px(10.0);
+    let unread = unread_notifications().unwrap_or(0);
 
-    let Some(card) = popup::open(g, w!("WinDockCalendar"), Some(wndproc), card_w, card_h, anchor, s, mon) else { return };
+    let Some(card) = popup::open_stack(g, w!("WinDockCalendar"), Some(wndproc), card_w, &[notif_h, month_h], px(STACK_GAP), anchor, s, mon) else { return };
     let built = (|| -> windows::core::Result<(SpriteVisual, SpriteVisual, SpriteVisual, SpriteVisual)> {
         let content = card.content.clone();
         let highlight = popup::highlight(g, &content, s)?;
-        // Today's full date: the card's title, and the way back to this month.
-        let long = format_date(today.0, today.1, today.2, PCWSTR::null(), DATE_LONGDATE);
-        if let Some(t) = g.text(&long, 14.0 * s, true, 0, Rgba(1.0, 1.0, 1.0, 0.96)) {
-            popup::sprite(g, &content, &t, pad, title.1 + (title.3 - title.1 - t.h) / 2.0)?;
+        // The Notifications tile: a bell, the word, and the unread count (or an arrow).
+        let mid = notif_h / 2.0;
+        if let Some(t) = g.text("\u{EA8F}", 16.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.9)) {
+            popup::sprite(g, &content, &t, pad, mid - t.h / 2.0)?;
         }
-        popup::solid(g, &content, Rgba(1.0, 1.0, 1.0, 0.08), pad, px(TITLE_H), card_w - pad * 2.0, 1.0, 0.0)?;
+        if let Some(t) = g.text("Notifications", 13.0 * s, false, 0, Rgba(1.0, 1.0, 1.0, 0.94)) {
+            popup::sprite(g, &content, &t, pad + px(30.0), mid - t.h / 2.0)?;
+        }
+        if unread > 0 {
+            let n = if unread > 99 { "99+".to_string() } else { unread.to_string() };
+            if let Some(l) = g.layout(&n, 12.0 * s, true, 0, px(60.0)) {
+                let (bw, bh) = ((l.w + px(14.0)).max(px(22.0)), px(22.0));
+                let accent2 = accent;
+                if let Some(b) = g.surface(bw, bh, |dc| {
+                    Gfx::fill_round(dc, rect(0.0, 0.0, bw, bh), bh / 2.0, accent2);
+                    Gfx::draw_layout(dc, &l, ((bw - l.w) / 2.0).round(), ((bh - l.h) / 2.0).round(), Rgba(0.0, 0.0, 0.0, 0.9));
+                }) {
+                    popup::sprite(g, &content, &b, card_w - pad - bw, mid - bh / 2.0)?;
+                }
+            }
+        } else if let Some(t) = g.text("\u{E76C}", 10.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.55)) {
+            popup::sprite(g, &content, &t, card_w - pad - t.w, mid - t.h / 2.0)?;
+        }
         // The arrows.
         for (glyph, r) in [("\u{E70E}", up), ("\u{E70D}", down)] {
             if let Some(t) = g.text(glyph, 12.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.85)) {
@@ -196,10 +242,12 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
         month: today.1,
         today,
         first_dow,
-        title,
+        notif,
+        month_rect: (pad - px(6.0), btn_t, up.0 - px(4.0), btn_t + btn),
         up,
         down,
         grid_top,
+        open_notifications: false,
         highlight,
         day_hover,
         label,
@@ -211,9 +259,12 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     draw_month(&mut state, 0);
     CALENDAR.with(|c| *c.borrow_mut() = Some(state));
     popup::modal_loop(|| CALENDAR.with(|c| c.borrow().as_ref().map(|s| s.done).unwrap_or(true)));
-    CALENDAR.with(|c| c.borrow_mut().take());
+    let state = CALENDAR.with(|c| c.borrow_mut().take());
     unsafe {
         let _ = DestroyWindow(hwnd);
+    }
+    if state.is_some_and(|s| s.open_notifications) {
+        crate::status::open_notification_center();
     }
 }
 
@@ -250,8 +301,8 @@ fn draw_month(s: &mut State, dir: i32) {
         if let Some(t) = s.g.text(&text, 14.0 * sc, true, 0, Rgba(1.0, 1.0, 1.0, 0.96)) {
             s.label.SetBrush(&t.brush)?;
             s.label.SetSize(Vector2 { X: t.w, Y: t.h })?;
-            let month_top = px(TITLE_H) + 1.0;
-            s.label.SetOffset(Vector3 { X: pad, Y: (month_top + (px(MONTH_H) - t.h) / 2.0).round(), Z: 0.0 })?;
+            let mid = (s.month_rect.1 + s.month_rect.3) / 2.0;
+            s.label.SetOffset(Vector3 { X: pad, Y: (mid - t.h / 2.0).round(), Z: 0.0 })?;
         }
         // The grid, as one surface: day numbers, today in an accent circle.
         let gw = cell * 7.0;
@@ -346,8 +397,11 @@ fn spot_at(s: &State, x: f32, y: f32) -> Option<Spot> {
     if inside(s.down) {
         return Some(Spot::Down);
     }
-    if inside(s.title) {
-        return Some(Spot::Title);
+    if inside(s.month_rect) {
+        return Some(Spot::Month);
+    }
+    if inside(s.notif) {
+        return Some(Spot::Notifications);
     }
     let sc = s.scale;
     let (pad, cell) = ((PAD * sc).round(), (CELL * sc).round());
@@ -368,7 +422,8 @@ fn set_hover(s: &mut State, spot: Option<Spot>) {
     let r = match spot {
         Some(Spot::Up) => Some(s.up),
         Some(Spot::Down) => Some(s.down),
-        Some(Spot::Title) => Some(s.title),
+        Some(Spot::Month) => Some(s.month_rect),
+        Some(Spot::Notifications) => Some(s.notif),
         _ => None,
     };
     popup::place(&s.highlight, r);
@@ -427,7 +482,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match if inside { spot_at(s, x, y) } else { None } {
                     Some(Spot::Up) => go(s, -1),
                     Some(Spot::Down) => go(s, 1),
-                    Some(Spot::Title) => go_today(s),
+                    Some(Spot::Month) => go_today(s),
+                    Some(Spot::Notifications) => {
+                        s.open_notifications = true;
+                        s.done = true;
+                    }
                     _ => {}
                 }
                 true

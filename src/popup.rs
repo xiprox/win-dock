@@ -39,6 +39,15 @@ pub struct Card {
 /// kept on the monitor.
 #[allow(clippy::too_many_arguments)]
 pub fn open(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, h: f32, anchor: POINT, scale: f32, mon: RECT) -> Option<Card> {
+    open_stack(g, class, proc, w, &[h], 0.0, anchor, scale, mon)
+}
+
+/// Like `open`, with several cards of width `w` stacked top to bottom, `gap` apart (the
+/// calendar's notifications tile above its month). They open, rise and close together; the
+/// content layer spans the whole stack, 0,0 being the top card's top-left corner.
+#[allow(clippy::too_many_arguments)]
+pub fn open_stack(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, heights: &[f32], gap: f32, anchor: POINT, scale: f32, mon: RECT) -> Option<Card> {
+    let h = heights.iter().sum::<f32>() + gap * (heights.len().max(1) - 1) as f32;
     let px = |v: f32| (v * scale).round();
     let margin = px(28.0);
     let cx = (anchor.x as f32 - w / 2.0).clamp(mon.left as f32 + px(8.0), mon.right as f32 - w - px(8.0)).round();
@@ -84,7 +93,13 @@ pub fn open(g: &mut Gfx, class: PCWSTR, proc: WNDPROC, w: f32, h: f32, anchor: P
         let corner = DWMWCP_DONOTROUND.0;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
     }
-    match build(g, hwnd, w, h, margin, scale) {
+    let mut segments = Vec::new();
+    let mut y = 0.0;
+    for &sh in heights {
+        segments.push((y, sh));
+        y += sh + gap;
+    }
+    match build(g, hwnd, w, h, &segments, margin, scale) {
         Ok((target, content)) => {
             unsafe {
                 if passive {
@@ -127,47 +142,56 @@ pub fn hit_test(card: &Card, hwnd: HWND, lp: LPARAM) -> LRESULT {
     LRESULT(if on_card { HTCLIENT as isize } else { HTTRANSPARENT as isize })
 }
 
-fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual)> {
+/// The pop-up's visuals: per segment (its top and height, in a stack `cw` wide and `ch`
+/// tall) a card background, then one content layer over all of them.
+#[allow(clippy::too_many_arguments)]
+fn build(g: &mut Gfx, hwnd: HWND, cw: f32, ch: f32, segments: &[(f32, f32)], margin: f32, s: f32) -> Result<(DesktopWindowTarget, ContainerVisual)> {
     let c = g.c.clone();
     let (target, root) = g.target(hwnd)?;
     let radius = (8.0 * s).round();
     let card = c.CreateContainerVisual()?;
     card.SetSize(Vector2 { X: cw, Y: ch })?;
-    let geom = c.CreateRoundedRectangleGeometry()?;
-    geom.SetSize(Vector2 { X: cw, Y: ch })?;
-    geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-    if let Some(mask) = g.surface(cw, ch, |dc| Gfx::fill_round(dc, rect(0.0, 0.0, cw, ch), radius, Rgba(0.0, 0.0, 0.0, 1.0))) {
-        let shadow = c.CreateDropShadow()?;
-        shadow.SetBlurRadius(26.0 * s)?;
-        shadow.SetOpacity(0.5)?;
-        shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
-        shadow.SetMask(&mask.brush)?;
-        let host = c.CreateSpriteVisual()?;
-        host.SetSize(Vector2 { X: cw, Y: ch })?;
-        host.SetShadow(&shadow)?;
-        card.Children()?.InsertAtTop(&host)?;
+    for &(top, sh) in segments {
+        let seg = c.CreateContainerVisual()?;
+        seg.SetSize(Vector2 { X: cw, Y: sh })?;
+        seg.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
+        let geom = c.CreateRoundedRectangleGeometry()?;
+        geom.SetSize(Vector2 { X: cw, Y: sh })?;
+        geom.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+        if let Some(mask) = g.surface(cw, sh, |dc| Gfx::fill_round(dc, rect(0.0, 0.0, cw, sh), radius, Rgba(0.0, 0.0, 0.0, 1.0))) {
+            let shadow = c.CreateDropShadow()?;
+            shadow.SetBlurRadius(26.0 * s)?;
+            shadow.SetOpacity(0.5)?;
+            shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * s, Z: 0.0 })?;
+            shadow.SetMask(&mask.brush)?;
+            let host = c.CreateSpriteVisual()?;
+            host.SetSize(Vector2 { X: cw, Y: sh })?;
+            host.SetShadow(&shadow)?;
+            seg.Children()?.InsertAtTop(&host)?;
+        }
+        let backdrop = c.CreateSpriteVisual()?;
+        backdrop.SetSize(Vector2 { X: cw, Y: sh })?;
+        backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
+        backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
+        seg.Children()?.InsertAtTop(&backdrop)?;
+        let tint = c.CreateShapeVisual()?;
+        tint.SetSize(Vector2 { X: cw, Y: sh })?;
+        let shape = c.CreateSpriteShapeWithGeometry(&geom)?;
+        shape.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.82).ui())?)?;
+        tint.Shapes()?.Append(&shape)?;
+        // Border on its own outline, inset half a pixel, so the 1 px stroke is one crisp row
+        // all the way round (centred on the edge, the corners came out brighter than the sides).
+        let border_geom = c.CreateRoundedRectangleGeometry()?;
+        border_geom.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+        border_geom.SetSize(Vector2 { X: cw - 1.0, Y: sh - 1.0 })?;
+        border_geom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
+        let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
+        border.SetStrokeBrush(&g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, sh)?)?;
+        border.SetStrokeThickness(1.0)?;
+        tint.Shapes()?.Append(&border)?;
+        seg.Children()?.InsertAtTop(&tint)?;
+        card.Children()?.InsertAtTop(&seg)?;
     }
-    let backdrop = c.CreateSpriteVisual()?;
-    backdrop.SetSize(Vector2 { X: cw, Y: ch })?;
-    backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
-    backdrop.SetClip(&c.CreateGeometricClipWithGeometry(&geom)?)?;
-    card.Children()?.InsertAtTop(&backdrop)?;
-    let tint = c.CreateShapeVisual()?;
-    tint.SetSize(Vector2 { X: cw, Y: ch })?;
-    let shape = c.CreateSpriteShapeWithGeometry(&geom)?;
-    shape.SetFillBrush(&c.CreateColorBrushWithColor(Rgba(0.12, 0.12, 0.14, 0.82).ui())?)?;
-    tint.Shapes()?.Append(&shape)?;
-    // Border on its own outline, inset half a pixel, so the 1 px stroke is one crisp row
-    // all the way round (centred on the edge, the corners came out brighter than the sides).
-    let border_geom = c.CreateRoundedRectangleGeometry()?;
-    border_geom.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
-    border_geom.SetSize(Vector2 { X: cw - 1.0, Y: ch - 1.0 })?;
-    border_geom.SetCornerRadius(Vector2 { X: radius - 0.5, Y: radius - 0.5 })?;
-    let border = c.CreateSpriteShapeWithGeometry(&border_geom)?;
-    border.SetStrokeBrush(&g.edge_brush(crate::gfx::EDGE_TOP, crate::gfx::EDGE_BOTTOM, ch)?)?;
-    border.SetStrokeThickness(1.0)?;
-    tint.Shapes()?.Append(&border)?;
-    card.Children()?.InsertAtTop(&tint)?;
     let content = c.CreateContainerVisual()?;
     card.Children()?.InsertAtTop(&content)?;
     root.Children()?.InsertAtTop(&card)?;
