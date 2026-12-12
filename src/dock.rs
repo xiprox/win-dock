@@ -1931,7 +1931,13 @@ impl Dock {
         let tiles: Vec<crate::preview::WinTile> = a
             .windows
             .iter()
-            .map(|w| crate::preview::WinTile { hwnd: w.hwnd, title: w.title.clone(), minimized: w.minimized, elsewhere: w.other_desktop })
+            .map(|w| crate::preview::WinTile {
+                hwnd: w.hwnd,
+                title: w.title.clone(),
+                minimized: w.minimized,
+                elsewhere: w.other_desktop,
+                buttons: crate::taskband::thumb_buttons(w.hwnd),
+            })
             .collect();
         // The hover label grows into the preview: it starts as the label, in the label's
         // place (scene.rs keeps it at the bottom of the label band, above the dock), and the
@@ -2786,6 +2792,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if with_dock(|d| {
                 d.layout();
                 d.redraw();
+                if msg == crate::taskband::WM_APP_TASKBAND_CHANGED {
+                    // Thumbnail buttons changed, maybe (play becomes pause).
+                    d.refresh_preview();
+                }
             })
             .is_none()
             {

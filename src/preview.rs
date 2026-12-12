@@ -34,6 +34,8 @@ pub struct WinTile {
     pub title: String,
     pub minimized: bool,
     pub elsewhere: bool,
+    /// The app's thumbnail toolbar (taskband.rs): (id, icon, tip, flags).
+    pub buttons: Vec<(u32, Option<isize>, String, u32)>,
 }
 
 struct Tile {
@@ -41,7 +43,17 @@ struct Tile {
     thumb: Option<isize>,
     rect: (f32, f32, f32, f32),
     close: (f32, f32, f32, f32),
+    /// Its thumbnail toolbar buttons: id, rectangle, THUMBBUTTONFLAGS.
+    buttons: Vec<(u32, (f32, f32, f32, f32), u32)>,
 }
+
+// THUMBBUTTONFLAGS.
+const THBF_DISABLED: u32 = 0x1;
+const THBF_DISMISSONCLICK: u32 = 0x2;
+const THBF_NOBACKGROUND: u32 = 0x4;
+const THBF_NONINTERACTIVE: u32 = 0x10;
+/// WM_COMMAND's notification code for a thumbnail button click.
+const THBN_CLICKED: usize = 0x1800;
 
 /// One window's thumbnail, measured: registered with DWM, the part of the window to show
 /// (its visible frame, cropped to between 1:1 and 2:1) and the image width that gives.
@@ -99,7 +111,10 @@ struct State {
     tiles: Vec<Tile>,
     hover: Option<usize>,
     hover_close: bool,
+    /// The hovered tile's thumbnail button (an index into its `buttons`).
+    hover_button: Option<usize>,
     highlight: SpriteVisual,
+    button_highlight: SpriteVisual,
     close_glyph: SpriteVisual,
     tracking: bool,
     /// The card in window coordinates (everything else is shadow margin).
@@ -367,7 +382,10 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
     let signature = format!(
         "{app_id}|{:?}|{}",
         anchor.x,
-        wins.iter().map(|w| format!("{:?}{}{}{}", w.hwnd.0, w.title, w.minimized, w.elsewhere)).collect::<Vec<_>>().join(";")
+        wins.iter()
+            .map(|w| format!("{:?}{}{}{}{:?}", w.hwnd.0, w.title, w.minimized, w.elsewhere, w.buttons.iter().map(|b| (b.0, b.1, b.3)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .join(";")
     );
     if !fading() && PREVIEW.with(|p| p.borrow().as_ref().map(|s| s.signature == signature).unwrap_or(false)) {
         return;
@@ -386,11 +404,14 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
     let img_h = px(124.0);
     let ipad = px(6.0);
     let title_h = if single { 0.0 } else { px(28.0) };
+    // Thumbnail toolbars (play, pause...) get a row under the image; every tile keeps the
+    // same height, so rows line up.
+    let buttons_h = if wins.iter().any(|w| !w.buttons.is_empty()) { px(32.0) } else { 0.0 };
     let gap = px(4.0);
     let pad = px(6.0);
     let margin = px(28.0);
     let plans: Vec<Plan> = wins.iter().map(|w| plan(hwnd, w.hwnd, img_h)).collect();
-    let tile_h = ipad + img_h + if single { ipad } else { title_h };
+    let tile_h = ipad + img_h + buttons_h + if single { ipad } else { title_h };
     let tile_w = |p: &Plan| p.img_w + ipad * 2.0;
     let rows: Vec<Vec<usize>> = (0..wins.len()).collect::<Vec<_>>().chunks(5).map(|c| c.to_vec()).collect();
     let row_w = |r: &[usize]| r.iter().map(|&i| tile_w(&plans[i])).sum::<f32>() + gap * (r.len() as f32 - 1.0);
@@ -423,7 +444,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
     };
     let morph = fresh;
 
-    let built = (|| -> windows::core::Result<(Vec<Tile>, SpriteVisual, SpriteVisual, ContainerVisual)> {
+    let built = (|| -> windows::core::Result<(Vec<Tile>, SpriteVisual, SpriteVisual, SpriteVisual, ContainerVisual)> {
         let c = g.c.clone();
         let radius = px(8.0);
         let ms = |v: f32| crate::gfx::ts(v);
@@ -476,6 +497,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
         let body = c.CreateContainerVisual()?;
         card.Children()?.InsertAtTop(&body)?;
         let highlight = popup::highlight(g, &body, s)?;
+        let button_highlight = popup::highlight(g, &body, s)?;
         root.Children()?.InsertAtTop(&card)?;
 
         // The bottom row's text: from where the label's text was to its place in the card.
@@ -542,8 +564,27 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
                 let (win, p) = (&wins[i], &plans[i]);
                 let tw = tile_w(p);
                 let (ix, iy) = (tl + ipad, tt + ipad);
+                // The thumbnail toolbar, centred under the image.
+                let mut buttons = Vec::new();
+                if !win.buttons.is_empty() {
+                    let (bw, bh, bgap) = (px(32.0), px(28.0), px(2.0));
+                    let total = win.buttons.len() as f32 * bw + (win.buttons.len() as f32 - 1.0) * bgap;
+                    let mut bx = (tl + (tw - total) / 2.0).round();
+                    let by = iy + img_h + ((buttons_h - bh) / 2.0).round();
+                    let icon_px = px(16.0);
+                    for (id, icon, _tip, flags) in &win.buttons {
+                        if let Some(surf) = icon.and_then(|h| g.hicon(HICON(h as _), icon_px)) {
+                            let v = popup::sprite(g, &body, &surf, bx + (bw - icon_px) / 2.0, by + (bh - icon_px) / 2.0)?;
+                            if flags & THBF_DISABLED != 0 {
+                                v.SetOpacity(0.4)?;
+                            }
+                        }
+                        buttons.push((*id, (bx, by, bx + bw, by + bh), *flags));
+                        bx += bw + bgap;
+                    }
+                }
                 // Several windows: each title centred under its image (clear of the ×).
-                let title_y = iy + img_h;
+                let title_y = iy + img_h + buttons_h;
                 if !single {
                     let title = if win.title.is_empty() { app_name.to_string() } else { win.title.clone() };
                     if let Some(l) = g.layout(&title, 12.0 * s, false, 0, (tw - close_sz * 2.0 - px(4.0)).max(px(24.0))) {
@@ -597,7 +638,7 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
                         (tl, tt, tl + tw, tt + tile_h),
                     )
                 };
-                tiles.push(Tile { hwnd: win.hwnd, thumb: p.thumb, rect, close });
+                tiles.push(Tile { hwnd: win.hwnd, thumb: p.thumb, rect, close, buttons });
                 tl += tw + gap;
             }
         }
@@ -606,10 +647,10 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
             None => c.CreateSpriteVisual()?,
         };
         close_glyph.SetOpacity(0.0)?;
-        Ok((tiles, highlight, close_glyph, card))
+        Ok((tiles, highlight, button_highlight, close_glyph, card))
     })();
 
-    let (tiles, highlight, close_glyph, card_visual) = match built {
+    let (tiles, highlight, button_highlight, close_glyph, card_visual) = match built {
         Ok(v) => v,
         Err(e) => {
             crate::log!("preview: build failed: {e}");
@@ -645,7 +686,9 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
             tiles,
             hover: None,
             hover_close: false,
+            hover_button: None,
             highlight,
+            button_highlight,
             close_glyph,
             tracking: false,
             card: (margin, margin, margin + card_w, margin + card_h),
@@ -664,6 +707,21 @@ fn update_hover(s: &mut State, x: f32, y: f32, margin: f32) {
         let c = s.tiles[i].close;
         cx >= c.0 && cx < c.2 && cy >= c.1 && cy < c.3
     });
+    // A thumbnail button that responds (not disabled, not just a picture).
+    let button = hit.and_then(|i| {
+        s.tiles[i]
+            .buttons
+            .iter()
+            .position(|(_, r, flags)| cx >= r.0 && cx < r.2 && cy >= r.1 && cy < r.3 && flags & (THBF_DISABLED | THBF_NONINTERACTIVE) == 0)
+    });
+    if button != s.hover_button || hit != s.hover {
+        s.hover_button = button;
+        let r = hit.zip(button).and_then(|(i, b)| {
+            let (_, r, flags) = s.tiles[i].buttons[b];
+            (flags & THBF_NOBACKGROUND == 0).then_some(r)
+        });
+        popup::place(&s.button_highlight, r);
+    }
     if hit != s.hover {
         // Peek: after a short rest on a tile, then straight from tile to tile; off the
         // tiles, the desktop comes back.
@@ -704,6 +762,8 @@ enum After {
     None,
     Activate(HWND),
     Close(HWND),
+    /// A thumbnail button: tell its window, and close the preview if the button says so.
+    Button(HWND, u32, bool),
     /// The fade-out is over.
     Gone,
 }
@@ -743,7 +803,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 update_hover(s, x, y, margin);
                 if let Some(i) = s.hover {
-                    after = if s.hover_close { After::Close(s.tiles[i].hwnd) } else { After::Activate(s.tiles[i].hwnd) };
+                    let t = &s.tiles[i];
+                    after = match s.hover_button {
+                        Some(b) => {
+                            let (id, _, flags) = t.buttons[b];
+                            After::Button(t.hwnd, id, flags & THBF_DISMISSONCLICK != 0)
+                        }
+                        None if s.hover_close => After::Close(t.hwnd),
+                        None => After::Activate(t.hwnd),
+                    };
                 }
                 true
             }
@@ -802,6 +870,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::winlist::activate(h);
         }
         After::Gone => clear(false),
+        After::Button(h, id, dismiss) => {
+            crate::log!("preview: thumbnail button {id} of {:x}", h.0 as usize);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM((THBN_CLICKED << 16) | id as usize), LPARAM(0));
+            }
+            if dismiss {
+                hide();
+            }
+        }
         After::Close(h) => {
             PREVIEW.with(|p| {
                 if let Some(s) = p.borrow_mut().as_mut() {

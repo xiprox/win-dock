@@ -28,8 +28,71 @@ pub const WM_APP_TASKBAND_CHANGED: u32 = WM_APP + 6;
 const MARK_FULLSCREEN: u32 = 60;
 const SET_PROGRESS_VALUE: u32 = 64;
 const SET_PROGRESS_STATE: u32 = 65;
+const THUMBBAR_ADD: u32 = 76;
+const THUMBBAR_UPDATE: u32 = 77;
 const SET_OVERLAY_ICON: u32 = 79;
 const SET_OVERLAY_DESCRIPTION: u32 = 85;
+
+// THUMBBUTTON's dwMask bits.
+const THB_ICON: u32 = 0x2;
+const THB_TOOLTIP: u32 = 0x4;
+const THB_FLAGS: u32 = 0x8;
+
+/// A button an app put under its window's thumbnail (ITaskbarList3::ThumbBarAddButtons).
+/// `flags` are THUMBBUTTONFLAGS: 1 disabled, 2 dismiss the preview on click, 4 no
+/// background, 8 hidden, 0x10 not interactive.
+pub struct ThumbButton {
+    pub id: u32,
+    /// Our own copy.
+    pub icon: Option<HICON>,
+    pub tip: String,
+    pub flags: u32,
+}
+
+/// The buttons of a ThumbBarAddButtons / ThumbBarUpdateButtons call, with the mask each
+/// came with. They arrive as shared memory made for our process (handle in lParam): a count,
+/// then one THUMBBUTTON per button with 32-bit handles (540 bytes: mask, id, image index,
+/// icon, a 260-character tip, flags). Measured 2026-12-12. Image-list pictures (THB_BITMAP)
+/// aren't read: the image list itself doesn't come with them.
+fn read_thumb_buttons(lp: LPARAM) -> Option<(Vec<(u32, ThumbButton)>, Vec<u8>)> {
+    use windows::Win32::UI::Shell::{SHFreeShared, SHLockShared, SHUnlockShared};
+    const SIZE: usize = 540;
+    unsafe {
+        let pid = windows::Win32::System::Threading::GetCurrentProcessId();
+        let handle = HANDLE(lp.0 as _);
+        let p = SHLockShared(handle, pid) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let u32_at = |off: usize| std::ptr::read_unaligned(p.add(off) as *const u32);
+        let count = (u32_at(0) as usize).min(7);
+        // The raw block, for explorer's own copy.
+        let raw = std::slice::from_raw_parts(p, 4 + count * SIZE).to_vec();
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 4 + i * SIZE;
+            let mask = u32_at(base);
+            let icon = HICON(u32_at(base + 12) as i32 as isize as _);
+            let tip: Vec<u16> = (0..260).map(|k| std::ptr::read_unaligned(p.add(base + 16 + k * 2) as *const u16)).take_while(|&c| c != 0).collect();
+            let copy = if mask & THB_ICON != 0 && !icon.is_invalid() { CopyIcon(icon).ok() } else { None };
+            out.push((mask, ThumbButton { id: u32_at(base + 4), icon: copy, tip: String::from_utf16_lossy(&tip), flags: u32_at(base + 536) }));
+        }
+        let _ = SHUnlockShared(p as _);
+        let _ = SHFreeShared(handle, pid);
+        Some((out, raw))
+    }
+}
+
+/// The same block as shared memory for explorer's process, so explorer's taskband can read
+/// what we pass on (the caller's block was made for us).
+fn share_with_explorer(raw: &[u8], explorer_band: HWND) -> Option<LPARAM> {
+    let pid = crate::util::window_pid(explorer_band);
+    if pid == 0 {
+        return None;
+    }
+    let h = unsafe { windows::Win32::UI::Shell::SHAllocShared(Some(raw.as_ptr() as _), raw.len() as u32, pid) };
+    (!h.is_invalid()).then(|| LPARAM(h.0 as isize))
+}
 
 /// ITaskbarList3 progress: the state (TBPFLAG: 1 indeterminate, 2 normal, 4 error,
 /// 8 paused) and the value, which arrives scaled to 0..=65535 (37/100 came as 24247).
@@ -48,6 +111,10 @@ struct Band {
     /// The last lParam of each message we show, per (message, window): what we pass on to
     /// explorer comes back through the hook, and is dropped here.
     sources: HashMap<(u32, isize), isize>,
+    /// Thumbnail toolbar buttons, per window.
+    thumbs: HashMap<isize, Vec<ThumbButton>>,
+    /// The thumbnail-button block just read, to pass on to explorer in a copy of its own.
+    pending_share: Option<Vec<u8>>,
     logged: HashSet<u32>,
 }
 
@@ -315,7 +382,7 @@ pub fn start(notify: HWND) -> Option<HWND> {
             let _ = ChangeWindowMessageFilterEx(hwnd, RELAY_BASE + n, MSGFLT_ALLOW, None);
         }
         let overlays = load_overlays();
-        BAND.with(|b| *b.borrow_mut() = Some(Band { hwnd, notify, overlays, progress: HashMap::new(), sources: HashMap::new(), logged: HashSet::new() }));
+        BAND.with(|b| *b.borrow_mut() = Some(Band { hwnd, notify, overlays, progress: HashMap::new(), sources: HashMap::new(), thumbs: HashMap::new(), pending_share: None, logged: HashSet::new() }));
         log!("taskband: our taskband window is {:x}", hwnd.0 as usize);
         Some(hwnd)
     }
@@ -361,7 +428,33 @@ pub fn prune_dead() {
         });
         b.progress.retain(|k, _| alive(k));
         b.sources.retain(|(_, k), _| alive(k));
+        b.thumbs.retain(|k, list| {
+            let keep = alive(k);
+            if !keep {
+                for x in list.drain(..) {
+                    if let Some(i) = x.icon {
+                        unsafe {
+                            let _ = DestroyIcon(i);
+                        }
+                    }
+                }
+            }
+            keep
+        });
     });
+}
+
+/// The thumbnail toolbar buttons shown for a window (hidden ones left out): (id, icon,
+/// tip, flags), the icon still ours.
+pub fn thumb_buttons(win: HWND) -> Vec<(u32, Option<isize>, String, u32)> {
+    BAND.with(|b| {
+        let Ok(b) = b.try_borrow() else { return Vec::new() };
+        let Some(b) = b.as_ref() else { return Vec::new() };
+        b.thumbs
+            .get(&(win.0 as isize))
+            .map(|l| l.iter().filter(|x| x.flags & 0x8 == 0).map(|x| (x.id, x.icon.map(|i| i.0 as isize), x.tip.clone(), x.flags)).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// Takes in one ITaskbarList message, sent to us or (`relayed`) to explorer's taskband.
@@ -423,6 +516,44 @@ fn record(b: &mut Band, n: u32, wp: WPARAM, lp: LPARAM, relayed: bool) -> bool {
             true
         }
         SET_OVERLAY_DESCRIPTION | MARK_FULLSCREEN => false,
+        THUMBBAR_ADD | THUMBBAR_UPDATE if !relayed => {
+            let win = wp.0 as isize;
+            let Some((got, raw)) = read_thumb_buttons(lp) else { return false };
+            b.pending_share = Some(raw);
+            let list = b.thumbs.entry(win).or_default();
+            if n == THUMBBAR_ADD {
+                for old in list.drain(..) {
+                    if let Some(i) = old.icon {
+                        unsafe {
+                            let _ = DestroyIcon(i);
+                        }
+                    }
+                }
+            }
+            for (mask, mut button) in got {
+                match list.iter_mut().find(|x| x.id == button.id) {
+                    Some(have) if n == THUMBBAR_UPDATE => {
+                        if mask & THB_ICON != 0 {
+                            if let Some(i) = have.icon.take() {
+                                unsafe {
+                                    let _ = DestroyIcon(i);
+                                }
+                            }
+                            have.icon = button.icon.take();
+                        }
+                        if mask & THB_TOOLTIP != 0 {
+                            have.tip = std::mem::take(&mut button.tip);
+                        }
+                        if mask & THB_FLAGS != 0 {
+                            have.flags = button.flags;
+                        }
+                    }
+                    _ => list.push(button),
+                }
+            }
+            log!("taskband: thumbnail buttons on {win:x}: {}", list.iter().map(|x| format!("{} '{}' {:x}", x.id, x.tip, x.flags)).collect::<Vec<_>>().join(", "));
+            true
+        }
         _ => {
             if b.logged.insert(n) {
                 log!("taskband: WM_USER+{n} wp={:x} lp={:x} (not handled, forwarded)", wp.0, lp.0);
@@ -453,16 +584,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if (WM_USER..WM_USER + 0x200).contains(&msg) {
-        let notify = BAND.with(|b| {
-            let Ok(mut b) = b.try_borrow_mut() else { return None };
-            let b = b.as_mut()?;
-            record(b, msg - WM_USER, wp, lp, false).then_some(b.notify)
+        let (notify, share) = BAND.with(|b| {
+            let Ok(mut b) = b.try_borrow_mut() else { return (None, None) };
+            let Some(b) = b.as_mut() else { return (None, None) };
+            let redraw = record(b, msg - WM_USER, wp, lp, false);
+            (redraw.then_some(b.notify), b.pending_share.take())
         });
         // Explorer's taskband gets everything too. A posted overlay goes on with our copy
-        // of the icon (the caller's may be gone by the time explorer reads it).
+        // of the icon (the caller's may be gone by the time explorer reads it); thumbnail
+        // buttons in a shared block of explorer's own.
         let target = crate::tray::explorer_taskband();
         let mut result = 0usize;
         if !target.is_invalid() && target != hwnd {
+            let lp = match share {
+                Some(raw) => match share_with_explorer(&raw, target) {
+                    Some(l) => l,
+                    None => return LRESULT(1),
+                },
+                None => lp,
+            };
             unsafe {
                 if InSendMessage().as_bool() {
                     SendMessageTimeoutW(target, msg, wp, lp, SMTO_ABORTIFHUNG, 1000, Some(&mut result));

@@ -13,6 +13,7 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 - **Window previews.**
   Hover an app to see live thumbnails of its windows.
   Rest on a thumbnail to peek at that window, click it to switch, or click its × or middle-click it to close it.
+  Buttons apps put under their thumbnails, such as a music player's play and skip, show under the image and work.
 - **The tray.**
   The notification area's icons sit in the dock, and the chevron opens the rest.
   Drag an icon between the two to choose where it lives.
@@ -80,6 +81,7 @@ These flags are for a terminal:
 - The dock lives on the primary monitor only.
 - Quick Settings and the notification center are Windows' own, so they open where Windows puts them.
 - Start finds apps only, not files, settings, or web results.
+- Thumbnail buttons drawn from an image list rather than icons show as blank buttons.
 - The calendar shows the month only, without your events.
 - On Windows 11 before 24H2, starting `win-dock.exe` from Explorer also opens a console window.
 - It's a prototype: expect rough edges.
