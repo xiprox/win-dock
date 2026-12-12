@@ -16,7 +16,7 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
 - **The tray.**
   The notification area's icons sit in the dock, and the chevron opens the rest.
   Drag an icon between the two to choose where it lives.
-  Badges apps put on their taskbar buttons, such as Discord's unread count, show on their dock icons.
+  Badges apps put on their taskbar buttons, such as Discord's unread count, show on their dock icons, and so do their progress bars, such as a download's or a file copy's.
 - **A volume mixer.**
   Click the volume icon for a slider per app playing sound, and one for everything.
   Click an app's icon in the mixer to mute it.

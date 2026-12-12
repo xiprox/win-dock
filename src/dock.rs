@@ -1750,7 +1750,17 @@ impl Dock {
                 Kind::Clock if snap.unread > 0 => Some(Badge::Count(snap.unread)),
                 _ => None,
             };
-            specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator, badge });
+            // Progress (ITaskbarList3): the first of the app's windows showing any.
+            let progress = match &it.kind {
+                Kind::App(i) => self.apps[*i]
+                    .windows
+                    .iter()
+                    .find_map(|w| crate::taskband::progress(w.hwnd))
+                    .filter(|p| p.state != 0)
+                    .map(|p| (p.state, p.value as f32 / 65535.0)),
+                _ => None,
+            };
+            specs.push(ItemSpec { id, l: it.l, t: it.t, r: it.r, b: it.b, content, key, magnify, indicator, badge, progress });
         }
         self.scene.instant = self.resize.is_some();
         let bar_h = self.s(self.bar_h());

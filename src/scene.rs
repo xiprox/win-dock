@@ -63,6 +63,9 @@ pub struct ItemSpec {
     pub magnify: bool,
     pub indicator: Indicator,
     pub badge: Option<Badge>,
+    /// An app's taskbar progress (ITaskbarList3): its TBPFLAG state (1 indeterminate,
+    /// 2 normal, 4 error, 8 paused) and how far along, 0 to 1.
+    pub progress: Option<(u32, f32)>,
 }
 
 /// A badge on an item: an app's overlay icon (ITaskbarList3::SetOverlayIcon, an HICON the
@@ -79,6 +82,11 @@ struct ItemVis {
     sprite: SpriteVisual,
     badge: SpriteVisual,
     badge_key: Option<Badge>,
+    progress: ContainerVisual,
+    progress_geom: CompositionRoundedRectangleGeometry,
+    progress_fill: SpriteVisual,
+    /// What the progress bar shows: (state, value in thousandths).
+    progress_key: Option<(u32, u16)>,
     dot: SpriteVisual,
     dot_geom: CompositionRoundedRectangleGeometry,
     key: String,
@@ -455,6 +463,22 @@ impl Scene {
                 let badge = c.CreateSpriteVisual()?;
                 badge.SetOpacity(0.0)?;
                 sprite.Children()?.InsertAtTop(&badge)?;
+                // The progress bar, across the icon's lower edge, under the badge: a dark
+                // track with the fill on it, clipped to a pill.
+                let progress = c.CreateContainerVisual()?;
+                progress.SetOpacity(0.0)?;
+                let progress_geom = c.CreateRoundedRectangleGeometry()?;
+                progress.SetClip(&c.CreateGeometricClipWithGeometry(&progress_geom)?)?;
+                let track = c.CreateSpriteVisual()?;
+                track.SetBrush(&c.CreateColorBrushWithColor(Rgba(0.0, 0.0, 0.0, 0.6).ui())?)?;
+                let size_follow = c.CreateExpressionAnimationWithExpression(h!("v.Size"))?;
+                size_follow.SetReferenceParameter(h!("v"), &progress)?;
+                track.StartAnimation(h!("Size"), &size_follow)?;
+                progress_geom.StartAnimation(h!("Size"), &size_follow)?;
+                let fill = c.CreateSpriteVisual()?;
+                progress.Children()?.InsertAtTop(&track)?;
+                progress.Children()?.InsertAtTop(&fill)?;
+                sprite.Children()?.InsertAtBottom(&progress)?;
                 let dot = c.CreateSpriteVisual()?;
                 let dot_geom = c.CreateRoundedRectangleGeometry()?;
                 dot.SetClip(&c.CreateGeometricClipWithGeometry(&dot_geom)?)?;
@@ -477,6 +501,10 @@ impl Scene {
                         sprite,
                         badge,
                         badge_key: None,
+                        progress,
+                        progress_geom,
+                        progress_fill: fill,
+                        progress_key: None,
                         dot,
                         dot_geom,
                         key: String::new(),
@@ -512,6 +540,7 @@ impl Scene {
             }
 
             self.sync_badge(spec, w, hgt)?;
+            self.sync_progress(spec, w, hgt)?;
 
             let iv = self.items.get_mut(&spec.id).unwrap();
             let size_changed = iv.size != (w, hgt);
@@ -676,6 +705,83 @@ impl Scene {
                 fade_to(0.0, 140.0)?;
             }
             None => {}
+        }
+        Ok(())
+    }
+
+    /// Brings an item's progress bar in line with its spec: it fades in and out, its fill
+    /// glides to each new value, and an indeterminate one runs a segment across, over and
+    /// over. Colours follow the taskbar's: accent, amber when paused, red on error.
+    fn sync_progress(&mut self, spec: &ItemSpec, w: f32, hgt: f32) -> Result<()> {
+        let key = spec.progress.map(|(st, f)| (st, (f.clamp(0.0, 1.0) * 1000.0) as u16));
+        let (old, resized) = {
+            let iv = &self.items[&spec.id];
+            (iv.progress_key, iv.size != (w, hgt))
+        };
+        if old == key && !resized {
+            return Ok(());
+        }
+        let c = self.g.c.clone();
+        let s = self.scale;
+        let iv = self.items.get_mut(&spec.id).unwrap();
+        iv.progress_key = key;
+        let (progress, geom, fill) = (iv.progress.clone(), iv.progress_geom.clone(), iv.progress_fill.clone());
+        let fade = |to: f32, ms: f32| -> Result<()> {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
+            a.SetDuration(ts(ms))?;
+            progress.StartAnimation(h!("Opacity"), &a)
+        };
+        let Some((state, f)) = spec.progress else {
+            if old.is_some() {
+                fade(0.0, 160.0)?;
+            }
+            return Ok(());
+        };
+        let f = f.clamp(0.0, 1.0);
+        let bw = (w * 0.72).round();
+        let bh = (4.0 * s).round().max(3.0);
+        progress.SetOffset(Vector3 { X: ((w - bw) / 2.0).round(), Y: hgt - bh - (4.0 * s).round(), Z: 0.0 })?;
+        progress.SetSize(Vector2 { X: bw, Y: bh })?;
+        geom.SetCornerRadius(Vector2 { X: bh / 2.0, Y: bh / 2.0 })?;
+        let color = match state {
+            4 => Rgba(0.95, 0.32, 0.3, 1.0),
+            8 => Rgba(1.0, 0.76, 0.18, 1.0),
+            _ => crate::mixer::accent(),
+        };
+        fill.SetBrush(&c.CreateColorBrushWithColor(color.ui())?)?;
+        let old_state = old.map(|(st, _)| st);
+        if state == 1 {
+            // Indeterminate: a third of the bar sweeping across.
+            if old_state != Some(1) || resized {
+                let seg = (bw * 0.35).round();
+                fill.SetSize(Vector2 { X: seg, Y: bh })?;
+                let lin = c.CreateLinearEasingFunction()?;
+                let sweep = c.CreateVector3KeyFrameAnimation()?;
+                sweep.InsertKeyFrameWithEasingFunction(0.0, Vector3 { X: -seg, Y: 0.0, Z: 0.0 }, &lin)?;
+                sweep.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: bw, Y: 0.0, Z: 0.0 }, &lin)?;
+                sweep.SetDuration(ts(1300.0))?;
+                sweep.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                fill.StartAnimation(h!("Offset"), &sweep)?;
+            }
+        } else {
+            if old_state == Some(1) {
+                fill.StopAnimation(h!("Offset"))?;
+            }
+            fill.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+            let to = Vector2 { X: (bw * f).round(), Y: bh };
+            if old.is_some() && !resized && old_state != Some(1) {
+                let a = c.CreateVector2KeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
+                a.SetDuration(ts(220.0))?;
+                fill.StartAnimation(h!("Size"), &a)?;
+            } else {
+                fill.StopAnimation(h!("Size"))?;
+                fill.SetSize(to)?;
+            }
+        }
+        if old.is_none() {
+            fade(1.0, 160.0)?;
         }
         Ok(())
     }

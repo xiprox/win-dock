@@ -321,7 +321,6 @@ pub fn overlay(win: HWND) -> Option<HICON> {
     BAND.with(|b| b.try_borrow().ok()?.as_ref()?.overlays.get(&(win.0 as isize)).copied())
 }
 
-#[allow(dead_code)] // the dock draws progress next; the messages are recorded already
 pub fn progress(win: HWND) -> Option<Progress> {
     BAND.with(|b| b.try_borrow().ok()?.as_ref()?.progress.get(&(win.0 as isize)).copied())
 }
