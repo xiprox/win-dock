@@ -118,8 +118,10 @@ const TIMER_PEEK: usize = 1;
 const TIMER_FADE_OUT: usize = 2;
 /// Steps the thumbnails' fade-in (16 ms ticks): after the card has mostly opened, quickly.
 const TIMER_FADE_IN: usize = 3;
-const FADE_IN_DELAY: u32 = 7;
-const FADE_IN_STEPS: u32 = 5;
+const FADE_IN_DELAY: u32 = 3;
+const FADE_IN_STEPS: u32 = 3;
+/// How long the label takes to open into the preview.
+const OPEN_MS: f32 = 140.0;
 /// How long the cursor rests on a tile before its window is peeked at; from then on the
 /// peek follows the cursor from tile to tile at once.
 const PEEK_DELAY_MS: u32 = 300;
@@ -484,7 +486,9 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
         card.Children()?.InsertAtTop(&row_text_v)?;
         let full = (0.0, 0.0, card_w, card_h);
         if morph {
-            let open = 210.0;
+            // Quick: the cursor already waited out the hold (dock.rs), so the opening itself
+            // must not add to it.
+            let open = OPEN_MS;
             let a = c.CreateVector2KeyFrameAnimation()?;
             a.InsertKeyFrameWithEasingFunction(1.0, Vector2 { X: 0.0, Y: 0.0 }, &g.ease)?;
             a.SetDuration(ms(open))?;
@@ -503,13 +507,13 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
                 row_text_v.SetOpacity(0.0)?;
                 let f = c.CreateScalarKeyFrameAnimation()?;
                 f.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
-                f.SetDuration(ms(140.0))?;
+                f.SetDuration(ms(90.0))?;
                 row_text_v.StartAnimation(windows::core::h!("Opacity"), &f)?;
                 if let Some(old) = g.text(label, 12.5 * s, false, 0, Rgba(1.0, 1.0, 1.0, 1.0)) {
                     let ov = popup::sprite(g, &card, &old, start.0 + (start.2 - old.w) / 2.0, start.1 + (start.3 - old.h) / 2.0)?;
                     let o = c.CreateScalarKeyFrameAnimation()?;
                     o.InsertKeyFrameWithEasingFunction(1.0, 0.0, &g.ease)?;
-                    o.SetDuration(ms(90.0))?;
+                    o.SetDuration(ms(60.0))?;
                     ov.StartAnimation(windows::core::h!("Opacity"), &o)?;
                 }
             }
@@ -520,8 +524,8 @@ pub fn show(g: &mut Gfx, notify: HWND, app_id: &str, app_name: &str, label: &str
             body.SetOpacity(0.0)?;
             let bf = c.CreateScalarKeyFrameAnimation()?;
             bf.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.ease)?;
-            bf.SetDuration(ms(130.0))?;
-            bf.SetDelayTime(ms(110.0))?;
+            bf.SetDuration(ms(80.0))?;
+            bf.SetDelayTime(ms(50.0))?;
             body.StartAnimation(windows::core::h!("Opacity"), &bf)?;
         } else {
             row_text_v.SetOffset(text_at(full))?;
