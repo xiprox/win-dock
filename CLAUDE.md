@@ -22,6 +22,8 @@ settings, the taskbar setting it restores) in `state/`; a release build keeps th
   the dock: `feat: peek at a window from its preview`. `docs:`, `ci:`, `build:`, `refactor:` and
   `chore:` cover the rest and make no release on their own.
 - Write commit messages to a file and `git commit -F` it: PowerShell mangles quotes in `-m`.
+- Commit locally, and push only when the user asks: they batch pushes, so each push doesn't
+  update the release PR.
 - Nothing personal in the tree, because the repository is public: no username, home folder path,
   machine name or email address in any file. Before committing, run this in PowerShell; no output
   means none was found:

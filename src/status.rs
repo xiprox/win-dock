@@ -49,6 +49,25 @@ pub struct Snapshot {
     pub volume: Option<(u32, bool)>,
     pub net: Net,
     pub battery: Option<(u32, bool)>,
+    /// Unread notifications (0 when unknown).
+    pub unread: u32,
+}
+
+/// Unread notifications, as the shell publishes them in the WNF state WNF_SHEL_NOTIFICATIONS
+/// (0x0D83063EA3BC1035): a 32-bit count. Undocumented, so each new value is logged: it went
+/// from 0 to 1 when a test toast arrived and back to 0 when it was removed (measured on
+/// Windows 11, 2026-12-12).
+pub fn unread_notifications() -> Option<u32> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type QueryFn = unsafe extern "system" fn(*const u64, *const core::ffi::c_void, *const core::ffi::c_void, *mut u32, *mut core::ffi::c_void, *mut u32) -> i32;
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let f: QueryFn = std::mem::transmute(GetProcAddress(ntdll, windows::core::s!("NtQueryWnfStateData"))?);
+        let name: u64 = 0x0D83_063E_A3BC_1035;
+        let (mut stamp, mut value, mut size) = (0u32, 0u32, 4u32);
+        let status = f(&name, std::ptr::null(), std::ptr::null(), &mut stamp, &mut value as *mut u32 as *mut _, &mut size);
+        (status == 0 && size == 4).then_some(value)
+    }
 }
 
 pub type Shared = Arc<Mutex<Snapshot>>;
@@ -67,6 +86,7 @@ pub fn spawn(notify: HWND) -> Shared {
             if tick % 5 == 0 {
                 net = network(nlm.as_ref());
             }
+            let unread = unread_notifications().unwrap_or(0);
             let snap = Snapshot {
                 time: time_string(),
                 date: date_string(w!("ddd d MMM"), 0),
@@ -74,7 +94,11 @@ pub fn spawn(notify: HWND) -> Shared {
                 volume: volume(),
                 net,
                 battery: battery(),
+                unread,
             };
+            if s2.lock().map(|g| g.unread != unread).unwrap_or(false) {
+                crate::log!("status: unread notifications {unread}");
+            }
             let changed = {
                 let mut g = s2.lock().unwrap();
                 if *g != snap {

@@ -38,7 +38,8 @@ pub enum Content {
     Tray { hicon: Option<isize> },
     Glyph { glyph: String, alpha: f32 },
     Text { text: String },
-    Clock { time: String, date: String },
+    /// `unread`: unread notifications, shown as an accent circle right of the text (0: none).
+    Clock { time: String, date: String, unread: u32 },
     Sep,
 }
 
@@ -594,16 +595,33 @@ impl Scene {
             }
             Content::Glyph { glyph, alpha } => self.g.text(glyph, 16.0 * s, false, 1, Rgba(1.0, 1.0, 1.0, 0.95 * alpha)),
             Content::Text { text } => self.g.text(text, 12.0 * s, false, 0, white),
-            Content::Clock { time, date } => {
+            Content::Clock { time, date, unread } => {
                 let tl = self.g.layout(time, 13.5 * s, true, 0, 400.0);
                 let dl = self.g.layout(date, 11.5 * s, false, 0, 400.0);
+                // Unread notifications: an accent circle with the count, right of the text.
+                let count = match *unread {
+                    0 => None,
+                    n if n > 99 => Some("99+".to_string()),
+                    n => Some(n.to_string()),
+                };
+                let cl = count.as_ref().and_then(|c| self.g.layout(c, 10.5 * s, true, 0, 100.0));
+                let accent = crate::mixer::accent();
                 match (tl, dl) {
                     (Some(tl), Some(dl)) => {
-                        let sw = tl.w.max(dl.w) + 2.0;
-                        let sh = tl.h + dl.h;
+                        let text_w = tl.w.max(dl.w) + 2.0;
+                        let bh = (18.0 * s).round();
+                        let bw = cl.as_ref().map(|l| (l.w + 10.0 * s).round().max(bh)).unwrap_or(0.0);
+                        let gap = if cl.is_some() { (8.0 * s).round() } else { 0.0 };
+                        let sw = text_w + gap + bw;
+                        let sh = (tl.h + dl.h).max(bh);
                         self.g.surface(sw, sh, |dc| {
-                            Gfx::draw_layout(dc, &tl, ((sw - tl.w) / 2.0).round(), 0.0, Rgba(1.0, 1.0, 1.0, 1.0));
-                            Gfx::draw_layout(dc, &dl, ((sw - dl.w) / 2.0).round(), tl.h, Rgba(1.0, 1.0, 1.0, 0.72));
+                            Gfx::draw_layout(dc, &tl, ((text_w - tl.w) / 2.0).round(), 0.0, Rgba(1.0, 1.0, 1.0, 1.0));
+                            Gfx::draw_layout(dc, &dl, ((text_w - dl.w) / 2.0).round(), tl.h, Rgba(1.0, 1.0, 1.0, 0.72));
+                            if let Some(l) = &cl {
+                                let (x, y) = (text_w + gap, ((sh - bh) / 2.0).round());
+                                Gfx::fill_round(dc, rect(x, y, x + bw, y + bh), bh / 2.0, accent);
+                                Gfx::draw_layout(dc, l, (x + (bw - l.w) / 2.0).round(), (y + (bh - l.h) / 2.0).round(), Rgba(0.0, 0.0, 0.0, 0.9));
+                            }
                         })
                     }
                     _ => None,

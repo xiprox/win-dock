@@ -40,24 +40,6 @@ enum Spot {
     Day(usize),
 }
 
-/// Unread notifications, as the shell publishes them in the WNF state WNF_SHEL_NOTIFICATIONS
-/// (0x0D83063EA3BC1035): a 32-bit count. Undocumented: it read 0 with no unread notifications
-/// (measured on Windows 11, 2026-12-12); that it counts up is unverified, so the count shows
-/// only when it's above zero, and each value read is logged.
-fn unread_notifications() -> Option<u32> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    type QueryFn = unsafe extern "system" fn(*const u64, *const core::ffi::c_void, *const core::ffi::c_void, *mut u32, *mut core::ffi::c_void, *mut u32) -> i32;
-    unsafe {
-        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
-        let f: QueryFn = std::mem::transmute(GetProcAddress(ntdll, windows::core::s!("NtQueryWnfStateData"))?);
-        let name: u64 = 0x0D83_063E_A3BC_1035;
-        let (mut stamp, mut value, mut size) = (0u32, 0u32, 4u32);
-        let status = f(&name, std::ptr::null(), std::ptr::null(), &mut stamp, &mut value as *mut u32 as *mut _, &mut size);
-        crate::log!("calendar: unread notifications {value} (status {status:#x}, stamp {stamp})");
-        (status == 0 && size == 4).then_some(value)
-    }
-}
-
 struct State {
     card: Card,
     g: Gfx,
@@ -172,7 +154,7 @@ pub fn show(g: &mut Gfx, anchor: POINT, scale: f32, mon: RECT) {
     let weekdays_top = month_top + px(MONTH_H) - px(6.0);
     let grid_top = weekdays_top + px(WEEKDAYS_H);
     let month_h = grid_top - month_top + cell * 6.0 + px(10.0);
-    let unread = unread_notifications().unwrap_or(0);
+    let unread = crate::status::unread_notifications().unwrap_or(0);
 
     let Some(card) = popup::open_stack(g, w!("WinDockCalendar"), Some(wndproc), card_w, &[notif_h, month_h], px(STACK_GAP), anchor, s, mon) else { return };
     let built = (|| -> windows::core::Result<(SpriteVisual, SpriteVisual, SpriteVisual, SpriteVisual)> {

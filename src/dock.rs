@@ -1288,7 +1288,12 @@ impl Dock {
         let s = self.scale;
         let tw = self.scene.g.layout(&snap.time, 13.5 * s, true, 0, 400.0).map(|l| l.w).unwrap_or(0.0);
         let dw = self.scene.g.layout(&snap.date, 11.5 * s, false, 0, 400.0).map(|l| l.w).unwrap_or(0.0);
-        let clock_w = (tw.max(dw) + self.s(18.0)).max(self.s(64.0));
+        let mut clock_w = (tw.max(dw) + self.s(18.0)).max(self.s(64.0));
+        if snap.unread > 0 {
+            // Room for the unread count's circle (scene.rs draws it right of the text).
+            let digits = if snap.unread > 99 { 3.0 } else if snap.unread > 9 { 2.0 } else { 1.0 };
+            clock_w += self.s(8.0) + self.s(18.0).max(self.s(10.0 + 7.0 * digits));
+        }
         push(Kind::Clock, clock_w, &mut x);
 
         let total = x;
@@ -1533,8 +1538,8 @@ impl Dock {
                 }
                 Kind::Clock => (
                     "clock".to_string(),
-                    Content::Clock { time: snap.time.clone(), date: snap.date.clone() },
-                    format!("clock:{}|{}", snap.time, snap.date),
+                    Content::Clock { time: snap.time.clone(), date: snap.date.clone(), unread: snap.unread },
+                    format!("clock:{}|{}|{}", snap.time, snap.date, snap.unread),
                     false,
                     Indicator::None,
                 ),
