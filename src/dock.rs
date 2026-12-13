@@ -461,8 +461,10 @@ pub fn run(opts: Options) {
         if opts.hide_taskbar {
             install_win_key_hook();
         }
-        // Updates, for an installed copy (install.rs).
+        // Updates, for an installed copy (install.rs); and "Start with Windows" looked up (a
+        // Run entry from an earlier version moves to a logon task).
         crate::install::start_checks(hwnd);
+        std::thread::spawn(crate::autostart::refresh);
         install_hooks();
         SetTimer(Some(hwnd), TIMER_SLOW, 2000, None);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

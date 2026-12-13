@@ -47,6 +47,19 @@ unsafe extern "system" fn on_console_ctrl(_ctrl: u32) -> BOOL {
     BOOL(1)
 }
 
+/// The logon task can start the dock before explorer has made its taskbar, which the dock
+/// hides and stands in for: wait for it (up to half a minute).
+fn wait_for_explorer() {
+    let started = std::time::Instant::now();
+    while taskbar::explorer_taskbars().is_empty() && started.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let waited = started.elapsed().as_millis();
+    if waited >= 100 {
+        log!("dock: waited {waited} ms for explorer's taskbar");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -134,6 +147,16 @@ fn main() {
         }
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--autostart") {
+        // "Start with Windows" from a terminal: on, off, or how it stands.
+        match args.get(i + 1).map(String::as_str) {
+            Some("on") => autostart::set(true),
+            Some("off") => autostart::set(false),
+            _ => {}
+        }
+        println!("Start with Windows: {}", if autostart::is_enabled() { "on" } else { "off" });
+        return;
+    }
     if has("--pins") {
         // Runs the same pin sync the dock does at startup and prints the result.
         for (i, p) in pins::load().iter().enumerate() {
@@ -168,7 +191,16 @@ fn main() {
     }));
 
     log!("---- win-dock starting ----");
-    dock::run(dock::Options { hide_taskbar: !has("--keep-taskbar"), tray: !has("--no-tray") });
+    // The shell: kept responsive while the rest of sign-in's startup apps load.
+    unsafe {
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    let hide_taskbar = !has("--keep-taskbar");
+    if hide_taskbar {
+        wait_for_explorer();
+    }
+    dock::run(dock::Options { hide_taskbar, tray: !has("--no-tray") });
     // Everything is restored by now. Skip thread-local teardown of the compositor objects
     // (their destruction after the dispatcher queue is gone ended the process with an
     // error code).

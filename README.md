@@ -50,7 +50,7 @@ win-dock runs on Windows 11 (x64).
 3. To bring the taskbar back, right-click Start or an empty spot on the dock and choose "Quit dock and restore the taskbar".
    The dock is in Start as win-dock, to start it again.
 
-The dock starts with Windows; turn that off with "Start with Windows" in its right-click menu.
+The dock starts with Windows, as soon as you sign in; turn that off with "Start with Windows" in its right-click menu.
 It updates itself: it looks for a new release now and then and downloads it in the background, then applies it the next time it starts, or right away from "Restart to update" in its menu.
 To remove it, uninstall win-dock from Settings > Apps > Installed apps; the taskbar comes back.
 
@@ -79,6 +79,7 @@ These flags are for a terminal:
 | `--no-tray` | Leaves the notification area to explorer |
 | `--list` | Prints every top-level window and why it is or isn't in the dock |
 | `--pins` | Prints the pins, after syncing them with the taskbar's |
+| `--autostart on`, `off` | Turns "Start with Windows" on or off; without a word it says how it stands |
 | `--poke <pop-up>` | Opens `menu`, `mixer`, `calendar`, `start`, `overflow`, `preview`, or `peek` in the running dock without taking focus, for screenshots |
 | `--showcase <words>` | Leaves apps, tray icons, and mixer rows whose name or program path contains one of the comma-separated words out of the running dock, for screenshots; without words it brings them back |
 
