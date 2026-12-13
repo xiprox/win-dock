@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/xiprox/win-dock/compare/v0.3.0...v0.3.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* start the dock the moment you sign in, not after every other startup app ([0521258](https://github.com/xiprox/win-dock/commit/0521258c8359416938547211cd1e89bf568fb798))
+
 ## [0.3.0](https://github.com/xiprox/win-dock/compare/v0.2.0...v0.3.0) (2026-12-12)
 
 
