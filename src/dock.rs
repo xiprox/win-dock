@@ -86,6 +86,8 @@ const TIMER_KEY_CAPTURE: usize = 25;
 /// after PEEK_IDLE_TICKS with the cursor away from the dock and nothing of it open.
 const TIMER_PEEK: usize = 26;
 const PEEK_IDLE_TICKS: u32 = 100;
+/// The peek is over and the dock has slid away: it hides for the fullscreen app now.
+const TIMER_PEEK_GONE: usize = 27;
 /// From the keyboard hook: a key went down during a peek.
 const WM_APP_PEEK_END: u32 = WM_APP + 11;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
@@ -337,6 +339,8 @@ struct Dock {
     search_span: Option<(f32, f32)>,
     /// The dock is staying up over a fullscreen app (TIMER_PEEK).
     peek: Option<Peek>,
+    /// The peek is over and the dock is sliding away (TIMER_PEEK_GONE).
+    peek_leaving: bool,
     /// Start is being closed from the dock (the Windows key again, a click on the bar): over a
     /// fullscreen app, a peek follows.
     peek_asked: bool,
@@ -460,6 +464,7 @@ pub fn run(opts: Options) {
             searching: false,
             search_span: None,
             peek: None,
+            peek_leaving: false,
             peek_asked: false,
             held_full: None,
         };
@@ -1362,7 +1367,8 @@ impl Dock {
         log!("dock: Start closed from the dock over a fullscreen app; staying up over it");
     }
 
-    /// The peek is over (Start opened again: it just stops).
+    /// The peek is over (Start opened again: it just stops, and a dock sliding away comes
+    /// back up).
     fn stop_peek(&mut self) {
         if self.peek.take().is_some() {
             PEEKING.store(false, Ordering::SeqCst);
@@ -1370,19 +1376,67 @@ impl Dock {
                 let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
             }
         }
+        if std::mem::take(&mut self.peek_leaving) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_GONE);
+            }
+            if !self.settings.autohide {
+                // (With auto-hide, it's concealed: reveal() brings it up.)
+                let dist = self.reserve_h() as f32;
+                self.scene.slide(false, dist);
+            }
+        }
     }
 
-    /// The peek is over: the dock hides again if the fullscreen app is (still) in front.
+    /// The peek is over: if the fullscreen app is (still) in front, the dock slides away,
+    /// as auto-hide does, and then hides for it.
     fn end_peek(&mut self, why: &str) {
         if self.peek.is_none() {
             return;
         }
         self.stop_peek();
         let full = self.held_full.take() == Some(true) || self.fullscreen_in_front();
-        log!("dock: peek over ({why}){}", if full { ", hiding again" } else { "" });
-        if full {
+        log!("dock: peek over ({why}){}", if full { ", sliding away" } else { "" });
+        if !full {
+            return;
+        }
+        if self.settings.autohide {
             self.conceal();
+        } else {
+            self.hover = None;
+            self.update_hover(None);
+            self.scene.set_light(None);
+            crate::preview::hide();
+            let dist = self.reserve_h() as f32;
+            self.scene.slide(true, dist);
+        }
+        self.peek_leaving = true;
+        unsafe { SetTimer(Some(self.hwnd), TIMER_PEEK_GONE, 260, None) };
+    }
+
+    /// TIMER_PEEK_GONE: the dock has slid away. It hides for the fullscreen app, or, if that
+    /// went meanwhile, comes back up.
+    fn on_peek_gone(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PEEK_GONE);
+        }
+        if !std::mem::take(&mut self.peek_leaving) {
+            return;
+        }
+        let full = self.held_full.take() == Some(true) || self.fullscreen_in_front();
+        if full {
             self.set_fullscreen(true);
+        }
+        if self.settings.autohide {
+            // Concealed either way, as auto-hide leaves it.
+            return;
+        }
+        if self.fullscreen {
+            // Hidden now: back in place for when it shows again.
+            self.scene.unslide();
+        } else {
+            let dist = self.reserve_h() as f32;
+            self.scene.slide(false, dist);
         }
     }
 
@@ -3159,6 +3213,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_PEEK => {
                     with_dock(|d| d.on_peek_tick());
+                }
+                TIMER_PEEK_GONE => {
+                    with_dock(|d| d.on_peek_gone());
                 }
                 _ => {}
             }

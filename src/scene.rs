@@ -384,6 +384,13 @@ impl Scene {
         })();
     }
 
+    /// Puts the bar back up at once, without a slide (its window is hidden meanwhile).
+    pub fn unslide(&mut self) {
+        self.hidden = false;
+        let _ = self.slide.StopAnimation(h!("Offset"));
+        let _ = self.slide.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+    }
+
     /// Moves the icon light to the cursor (None: dim it out).
     pub fn set_light(&mut self, at: Option<(f32, f32)>) {
         let _ = (|| -> Result<()> {
