@@ -16,7 +16,7 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
   Buttons apps put under their thumbnails, such as a music player's play and skip, show under the image and work.
 - **The tray.**
   The notification area's icons sit in the dock, and the chevron opens the rest.
-  Drag an icon between the two to choose where it lives.
+  Drag an icon between the two to choose where it lives, or along the others to put them in your own order; the order stays when apps restart.
   Badges apps put on their taskbar buttons, such as Discord's unread count, show on their dock icons, and so do their progress bars, such as a download's or a file copy's.
 - **A volume mixer.**
   Click the volume icon for a slider per app playing sound, and one for everything.
@@ -66,7 +66,7 @@ If the dock ever stops without restoring the taskbar, run `win-dock --restore` f
   Apps that started before the dock keep sending badges to explorer's taskbar, so the dock loads a small hook into that explorer thread, which passes them on to the dock while it runs; the same hook catches notification icons sent to explorer while one of Windows' own flyouts is open.
   Apps that ask where the taskbar is, to place a window next to it, get the dock's band.
 - **Drawing** uses Windows.UI.Composition, with Direct2D and DirectWrite for icons and text, and the desktop window manager for live thumbnails.
-- **Files**: the dock is installed in `%LOCALAPPDATA%\win-dock\`, and keeps its log, pins, Start pins, what Start learned, settings, and the taskbar setting it restores there too.
+- **Files**: the dock is installed in `%LOCALAPPDATA%\win-dock\`, and keeps its log, pins, Start pins, tray icon order, what Start learned, settings, and the taskbar setting it restores there too.
   The only thing it sends off your machine is the update check, which asks GitHub for the latest release.
 - **Installing and updates** go through [Velopack](https://velopack.io).
 

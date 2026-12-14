@@ -1,7 +1,8 @@
 //! The tray overflow pop-up: tray icons that aren't shown in the dock, in a grid on the
 //! shared pop-up card. Hovering an icon shows its tooltip above it after a short delay
 //! (then instantly while moving between icons). Clicking forwards the click to the app;
-//! dragging an icon out and dropping it on the dock keeps it in the dock.
+//! dragging an icon moves it among the others, and dropping it on the dock keeps it in the
+//! dock, where it was dropped.
 
 use std::cell::RefCell;
 
@@ -20,7 +21,7 @@ use crate::util::{get_x_lparam, get_y_lparam};
 const TIMER_TIP: usize = 7;
 
 pub struct Choice {
-    pub index: usize,
+    pub key: crate::tray::IconKey,
     pub mouse: TrayMouse,
     pub ctrl: bool,
     /// Dragged out and dropped on the dock: show it in the dock from now on.
@@ -48,6 +49,8 @@ struct State {
     hover: Option<usize>,
     press: Option<(usize, i32, i32)>,
     dragging: bool,
+    /// Icons were moved among the others by dragging: the dock keeps the new order.
+    arranged: bool,
     drop_zone: RECT,
     result: Option<Choice>,
     done: bool,
@@ -156,6 +159,7 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         hover: None,
         press: None,
         dragging: false,
+        arranged: false,
         drop_zone,
         result: None,
         done: false,
@@ -163,21 +167,7 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
         highlight,
         keep_on_deactivate: false,
     };
-    let hwnd = state.card.hwnd;
-    // Apps ask the tray where their icon is (to place their menu); while we're open, it's
-    // here.
-    unsafe {
-        let mut wr = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut wr);
-        let (ox, oy) = (wr.left as f32 + state.card.rect.0, wr.top as f32 + state.card.rect.1);
-        let rects = state
-            .cells
-            .iter()
-            .zip(&state.keys)
-            .map(|(c, k)| (*k, RECT { left: (ox + c.0) as i32, top: (oy + c.1) as i32, right: (ox + c.2) as i32, bottom: (oy + c.3) as i32 }))
-            .collect();
-        crate::tray::set_overflow_rects(rects);
-    }
+    publish_rects(&state);
     OVERFLOW.with(|m| *m.borrow_mut() = Some(state));
     // While open, watch for clicks elsewhere (the pop-up may not be the active window
     // while an icon's menu is up, so losing focus can't be the only way to notice).
@@ -194,6 +184,11 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     let state = OVERFLOW.with(|m| m.borrow_mut().take());
     crate::tray::set_overflow_rects(Vec::new());
     crate::ghost::hide();
+    if let Some(s) = state.as_ref().filter(|s| s.arranged) {
+        // Before a drop on the dock is applied, which places the icon among the dock's.
+        let keys: Vec<_> = s.keys.iter().zip(&s.gone).filter(|(_, g)| !**g).map(|(k, _)| *k).collect();
+        crate::dock::overflow_arranged(&keys);
+    }
     let result = state.and_then(|s| {
         let r = s.result;
         popup::dismiss(s.card);
@@ -201,10 +196,71 @@ pub fn show(g: &mut Gfx, icons: &[TrayIcon], anchor: POINT, scale: f32, mon: REC
     });
     if !result.as_ref().is_some_and(|c| c.to_dock) {
         // Cancelled (or closed mid-drag): take the drop preview off the dock.
-        crate::dock::drop_hover(None);
+        crate::dock::drop_hover(None, POINT::default());
     }
     result
 }
+
+/// Apps ask the tray where their icon is (to place their menu); while we're open, it's here.
+fn publish_rects(s: &State) {
+    unsafe {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(s.card.hwnd, &mut wr);
+        let (ox, oy) = (wr.left as f32 + s.card.rect.0, wr.top as f32 + s.card.rect.1);
+        let rects = s
+            .cells
+            .iter()
+            .zip(&s.keys)
+            .map(|(c, k)| (*k, RECT { left: (ox + c.0) as i32, top: (oy + c.1) as i32, right: (ox + c.2) as i32, bottom: (oy + c.3) as i32 }))
+            .collect();
+        crate::tray::set_overflow_rects(rects);
+    }
+}
+
+/// Moves the icon in cell `from` to cell `to`; the ones between shift over by a cell.
+fn move_icon(s: &mut State, from: usize, to: usize) {
+    fn shift<T>(v: &mut Vec<T>, from: usize, to: usize) {
+        let x = v.remove(from);
+        v.insert(to, x);
+    }
+    shift(&mut s.tips, from, to);
+    shift(&mut s.icons, from, to);
+    shift(&mut s.keys, from, to);
+    shift(&mut s.pids, from, to);
+    shift(&mut s.sprites, from, to);
+    shift(&mut s.gone, from, to);
+    for i in from.min(to)..=from.max(to) {
+        let Some(v) = &s.sprites[i] else { continue };
+        let (l, t, r, b) = s.cells[i];
+        let size = v.Size().unwrap_or_default();
+        let to = Vector3 { X: l + (r - l - size.X) / 2.0, Y: t + (b - t - size.Y) / 2.0, Z: 0.0 };
+        let glided = (|| -> windows::core::Result<()> {
+            let a = v.Compositor()?.CreateVector3KeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &s.g.ease)?;
+            a.SetDuration(crate::gfx::ts(140.0))?;
+            v.StartAnimation(windows::core::h!("Offset"), &a)
+        })();
+        if glided.is_err() {
+            let _ = v.SetOffset(to);
+        }
+    }
+    s.arranged = true;
+    publish_rects(s);
+}
+
+/// The cell under a point (window coordinates), any icon's or none's.
+fn slot_at(s: &State, x: f32, y: f32) -> Option<usize> {
+    let (l, t, _, _) = s.card.rect;
+    let (cx, cy) = (x - l, y - t);
+    s.cells.iter().position(|&(a, b, c, d)| cx >= a && cx < c && cy >= b && cy < d)
+}
+
+fn set_dimmed(s: &State, i: usize, dim: bool) {
+    if let Some(v) = &s.sprites[i] {
+        let _ = v.SetOpacity(if dim { 0.3 } else { 1.0 });
+    }
+}
+
 
 fn show_tip(s: &mut State, idx: Option<usize>) {
     let text = idx.map(|i| s.tips[i].clone()).filter(|t| !t.is_empty());
@@ -306,13 +362,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     s.tracking = true;
                 }
-                // Press and move: drag the icon out (toward the dock).
+                // Press and move: drag the icon, to another place here or to the dock.
                 if let Some((i, px0, py0)) = s.press {
                     let far = (xi - px0).abs().max((yi - py0).abs()) as f32 > 6.0 * s.scale;
                     if !s.dragging && far && wp.0 & 0x0001 != 0 {
                         s.dragging = true;
                         show_tip(s, None);
+                        s.hover = None;
                         popup::place(&s.highlight, None);
+                        set_dimmed(s, i, true);
                         if let Some(icon) = s.icons[i] {
                             let sc = s.scale;
                             crate::ghost::show(&mut s.g, icon, cursor(), sc);
@@ -324,9 +382,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // Over the dock: it shows the icon, dimmed, where it would land.
                         let z = s.drop_zone;
                         let over = pt.x >= z.left && pt.x < z.right && pt.y >= z.top && pt.y < z.bottom;
-                        if over != s.over_dock {
-                            s.over_dock = over;
-                            crate::dock::drop_hover(over.then(|| s.keys[i]));
+                        if over {
+                            s.over_dock = true;
+                            crate::dock::drop_hover(Some(s.keys[i]), pt);
+                        } else if s.over_dock {
+                            s.over_dock = false;
+                            crate::dock::drop_hover(None, pt);
+                        }
+                        // Over another cell here: it moves there, the others make room.
+                        if let Some(to) = slot_at(s, x, y).filter(|&to| to != i) {
+                            move_icon(s, i, to);
+                            s.press = Some((to, px0, py0));
                         }
                         return true;
                     }
@@ -388,12 +454,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let pt = cursor();
                 let z = s.drop_zone;
                 let on_dock = pt.x >= z.left && pt.x < z.right && pt.y >= z.top && pt.y < z.bottom;
+                if let Some((i, _, _)) = s.press {
+                    set_dimmed(s, i, false);
+                }
                 if let (true, Some((i, _, _))) = (on_dock, s.press) {
-                    s.result = Some(Choice { index: i, mouse: TrayMouse::Left, ctrl: false, to_dock: true });
+                    s.result = Some(Choice { key: s.keys[i], mouse: TrayMouse::Left, ctrl: false, to_dock: true });
                     s.done = true;
                 } else if s.over_dock {
                     s.over_dock = false;
-                    crate::dock::drop_hover(None);
+                    crate::dock::drop_hover(None, pt);
                 }
                 s.dragging = false;
                 s.press = None;
@@ -420,7 +489,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match cell_at(s, x, y) {
                     Some(i) if ctrl && mouse == TrayMouse::Right => {
                         // Ctrl+right-click: the dock offers "Show in the dock".
-                        s.result = Some(Choice { index: i, mouse, ctrl, to_dock: false });
+                        s.result = Some(Choice { key: s.keys[i], mouse, ctrl, to_dock: false });
                         s.done = true;
                     }
                     Some(i) => {

@@ -29,6 +29,7 @@ mod taskband;
 mod taskbar;
 mod tray;
 mod traycfg;
+mod trayorder;
 mod util;
 mod winlist;
 

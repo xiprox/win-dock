@@ -294,8 +294,12 @@ struct Dock {
     settle_pt: (i32, i32),
     /// A click on the hovered app: no preview for it until the cursor moves to another item.
     preview_blocked: bool,
-    /// An overflow icon being dragged over the dock: shown dimmed where it would land.
+    /// An overflow icon being dragged over the dock: shown dimmed where it would land, at
+    /// this place among the dock's tray icons (the one nearest the cursor).
     tray_drop: Option<IconKey>,
+    tray_drop_at: Option<usize>,
+    /// The order of the tray icons, as arranged by dragging them.
+    tray_order: crate::trayorder::TrayOrder,
     /// A dock tray icon being dragged to where a drop would send it to the overflow.
     tray_out: bool,
     flashing: HashSet<isize>,
@@ -430,6 +434,8 @@ pub fn run(opts: Options) {
             settle_pt: (i32::MIN, i32::MIN),
             preview_blocked: false,
             tray_drop: None,
+            tray_drop_at: None,
+            tray_order: crate::trayorder::TrayOrder::load(),
             tray_out: false,
             flashing: HashSet::new(),
             foreground: GetForegroundWindow(),
@@ -559,8 +565,16 @@ fn shutdown() {
 }
 
 /// Called by the overflow pop-up while an icon is dragged: over the dock or not.
-pub fn drop_hover(key: Option<IconKey>) {
-    with_dock(|d| d.set_tray_drop(key));
+pub fn drop_hover(key: Option<IconKey>, pt: POINT) {
+    with_dock(|d| d.set_tray_drop(key, pt));
+}
+
+/// The overflow pop-up's icons were rearranged by dragging: keep their new order.
+pub fn overflow_arranged(keys: &[IconKey]) {
+    with_dock(|d| {
+        d.tray_order.arrange(keys);
+        d.tray_order.save();
+    });
 }
 
 /// The drop target: something pinnable is being dragged at screen point (x, y). Opens a
@@ -941,8 +955,7 @@ fn perform(hwnd: HWND, action: Action) {
             let drop_zone = with_dock(|d| d.win).unwrap_or_default();
             let chosen = crate::overflow::show(&mut g, &icons, POINT { x: anchor.x, y: anchor.y - gap }, scale, mon, drop_zone);
             note_closed(1, anchor.x);
-            if let Some(c) = chosen {
-                let icon = &icons[c.index];
+            if let Some((c, icon)) = chosen.and_then(|c| icons.iter().find(|i| i.key == c.key).map(|i| (c, i))) {
                 let mut cursor = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut cursor);
@@ -1724,11 +1737,18 @@ impl Dock {
         items.push(Item { kind: Kind::Sep, l: x, t: icon_t + self.s(6.0), r: x + sep_w, b: icon_b - self.s(6.0) });
         x += sep_w + self.s(12.0);
 
-        let all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden && !showcase_hides_icon(i)).collect();
+        let mut all: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden && !showcase_hides_icon(i)).collect();
+        self.tray_order.sort(&mut all);
         // An icon dragged in from the overflow takes its future slot already.
         let in_dock = |i: &tray::TrayIcon| self.is_promoted(i) || self.tray_drop == Some(i.key);
         let hidden_count = all.iter().filter(|i| !in_dock(i)).count();
-        let icons: Vec<_> = all.into_iter().filter(|i| in_dock(i)).collect();
+        let mut icons: Vec<_> = all.into_iter().filter(|i| in_dock(i)).collect();
+        if let (Some(k), Some(at)) = (self.tray_drop, self.tray_drop_at) {
+            if let Some(from) = icons.iter().position(|i| i.key == k) {
+                let icon = icons.remove(from);
+                icons.insert(at.min(icons.len()), icon);
+            }
+        }
         let rows = if icons.len() > 6 { 2 } else { 1 };
         let cols = icons.len().div_ceil(rows).max(1);
         let cell = self.s(TRAY_CELL);
@@ -1837,7 +1857,11 @@ impl Dock {
     fn set_promoted(&mut self, key: IconKey, promoted: bool) {
         if self.tray_drop == Some(key) {
             // The drop preview becomes the real thing, in place.
+            let shown = self.dock_tray_keys();
+            self.tray_order.arrange(&shown);
+            self.tray_order.save();
             self.tray_drop = None;
+            self.tray_drop_at = None;
         }
         if let Some(icon) = tray::icons().into_iter().find(|i| i.key == key) {
             let guid = match key {
@@ -1917,7 +1941,37 @@ impl Dock {
     }
 
     fn hidden_icons(&self) -> Vec<tray::TrayIcon> {
-        tray::icons().into_iter().filter(|i| !i.hidden && !self.is_promoted(i) && !showcase_hides_icon(i)).collect()
+        let mut icons: Vec<_> = tray::icons().into_iter().filter(|i| !i.hidden && !self.is_promoted(i) && !showcase_hides_icon(i)).collect();
+        self.tray_order.sort(&mut icons);
+        icons
+    }
+
+    /// The dock's tray icons, in the order they're shown.
+    fn dock_tray_keys(&self) -> Vec<IconKey> {
+        self.items
+            .iter()
+            .filter_map(|it| match it.kind {
+                Kind::Tray(k) => Some(k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The place among the dock's tray icons nearest a point (dock coordinates), while it's
+    /// over them (or a cell's width off either end).
+    fn tray_slot_at(&self, x: f32, y: f32) -> Option<usize> {
+        let cells: Vec<&Item> = self.items.iter().filter(|it| matches!(it.kind, Kind::Tray(_))).collect();
+        let l = cells.iter().map(|c| c.l).fold(f32::MAX, f32::min);
+        let r = cells.iter().map(|c| c.r).fold(f32::MIN, f32::max);
+        let cell = self.s(TRAY_CELL);
+        if cells.is_empty() || x < l - cell || x > r + cell {
+            return None;
+        }
+        let dist = |c: &Item| {
+            let (dx, dy) = ((c.l + c.r) / 2.0 - x, (c.t + c.b) / 2.0 - y);
+            dx * dx + dy * dy
+        };
+        cells.iter().enumerate().min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
     }
 
     /// Showcase mode (`--showcase`) leaves this app out: matched on its name, its id, and
@@ -2080,10 +2134,24 @@ impl Dock {
     }
 
     /// The overflow pop-up reports a dragged icon over the dock (or not anymore).
-    fn set_tray_drop(&mut self, key: Option<IconKey>) {
-        if self.tray_drop != key {
+    /// `pt`: the cursor, on screen. The preview takes the place nearest it.
+    fn set_tray_drop(&mut self, key: Option<IconKey>, pt: POINT) {
+        let mut changed = self.tray_drop != key;
+        if changed {
             self.tray_drop = key;
+            self.tray_drop_at = None;
             self.layout();
+        }
+        if key.is_some() {
+            let (x, y) = ((pt.x - self.win.left) as f32, (pt.y - self.win.top) as f32);
+            let now = self.dock_tray_keys().iter().position(|k| Some(*k) == key);
+            if let Some(at) = self.tray_slot_at(x, y).filter(|&at| Some(at) != now) {
+                self.tray_drop_at = Some(at);
+                self.layout();
+                changed = true;
+            }
+        }
+        if changed {
             self.redraw();
         }
     }
@@ -2509,6 +2577,21 @@ impl Dock {
                 let hover = self.hover;
                 self.update_hover(hover);
             }
+            // Among the dock's tray icons: it moves to the place nearest the cursor, and the
+            // others make room.
+            if !out {
+                let mut keys = self.dock_tray_keys();
+                let from = keys.iter().position(|k| *k == key);
+                if let (Some(from), Some(to)) = (from, self.tray_slot_at(x as f32, y as f32)) {
+                    if to != from {
+                        let k = keys.remove(from);
+                        keys.insert(to, k);
+                        self.tray_order.arrange(&keys);
+                        self.layout();
+                        self.redraw();
+                    }
+                }
+            }
             return;
         }
         if !d.active {
@@ -2581,6 +2664,7 @@ impl Dock {
                 let _ = ReleaseCapture();
             }
             self.tray_out = false;
+            self.tray_order.save();
             if self.drop_hides(pt) {
                 self.set_promoted(key, false);
             } else {
@@ -3237,6 +3321,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         crate::ghost::hide();
                         d.scene.set_opacity(&drag.id, 1.0);
                         d.tray_out = false;
+                        d.tray_order.save();
                     } else if drag.active {
                         d.scene.drag_end(&drag.id);
                         if d.apps.get(drag.app).is_some_and(|a| a.pin.is_some()) {
