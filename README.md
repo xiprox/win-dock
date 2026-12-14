@@ -38,6 +38,7 @@ A macOS-style dock that replaces the Windows 11 taskbar, written in Rust.
   Auto-hide slides the dock off the screen until the cursor reaches the bottom edge under it.
   Drag the dock's top edge to resize it, or lock its size from the right-click menu.
   The dock steps aside for fullscreen games and videos.
+  To see it over one (for the time, say), tap the Windows key twice: Start opens and closes, and the dock stays up until you press a key or click in the game, or for 5 seconds with the cursor away from it.
 
 ## How to install it
 

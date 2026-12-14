@@ -81,6 +81,13 @@ const TIMER_BUTTONS_CREATED: usize = 22;
 const TIMER_START_KEY: usize = 24;
 /// Lets held keys out if Start never took the keyboard.
 const TIMER_KEY_CAPTURE: usize = 25;
+/// Start closed from the dock over a fullscreen app: the dock stays up over it (a peek, to see
+/// the time and the tray), checked every 50 ms. It ends at a key or a click in the app, or
+/// after PEEK_IDLE_TICKS with the cursor away from the dock and nothing of it open.
+const TIMER_PEEK: usize = 26;
+const PEEK_IDLE_TICKS: u32 = 100;
+/// From the keyboard hook: a key went down during a peek.
+const WM_APP_PEEK_END: u32 = WM_APP + 11;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -117,6 +124,8 @@ pub fn start_logo_parts(scale: f32) -> (f32, f32) {
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static DIRTY_POSTED: AtomicBool = AtomicBool::new(false);
 static HIDING_TASKBAR: AtomicBool = AtomicBool::new(false);
+/// A peek is on (Dock::peek), for the keyboard hook.
+static PEEKING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
@@ -322,6 +331,20 @@ struct Dock {
     /// The bar's extent before it narrowed into the search bar: that whole width still takes
     /// clicks while Start is open, and a click there (where Start was, say) closes Start.
     search_span: Option<(f32, f32)>,
+    /// The dock is staying up over a fullscreen app (TIMER_PEEK).
+    peek: Option<Peek>,
+    /// Start is being closed from the dock (the Windows key again, a click on the bar): over a
+    /// fullscreen app, a peek follows.
+    peek_asked: bool,
+    /// The last fullscreen change that came while the dock stayed up, applied when it can go.
+    held_full: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Peek {
+    ticks: u32,
+    /// Checks in a row with the cursor away and nothing of the dock open.
+    idle: u32,
 }
 
 fn register_class(name: PCWSTR, proc: WNDPROC, hinst: HINSTANCE) {
@@ -430,6 +453,9 @@ pub fn run(opts: Options) {
             appbar: false,
             searching: false,
             search_span: None,
+            peek: None,
+            peek_asked: false,
+            held_full: None,
         };
         let _ = ChangeWindowMessageFilterEx(hwnd, dock.taskbar_created_msg, MSGFLT_ALLOW, None);
         DOCK.with(|d| *d.borrow_mut() = Some(dock));
@@ -737,6 +763,13 @@ unsafe extern "system" fn win_key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRE
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
         if k.dwExtraInfo != OUR_KEYS && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            if down && !is_win && PEEKING.load(Ordering::SeqCst) {
+                // Back to the game: the dock can go.
+                let h = DOCK_HWND.load(Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as _)), WM_APP_PEEK_END, WPARAM(0), LPARAM(0));
+                }
+            }
             // Start is opening: hold the key for it (the Windows key itself goes on, and
             // lets out what was held: a second tap closes Start).
             if !is_win {
@@ -955,6 +988,7 @@ fn perform(hwnd: HWND, action: Action) {
         }
         Action::Start(by_key) => {
             if crate::start::is_open() {
+                with_dock(|d| d.peek_asked = true);
                 crate::start::close();
                 return;
             }
@@ -963,7 +997,12 @@ fn perform(hwnd: HWND, action: Action) {
             if !crate::popup::PASSIVE.with(|p| p.get()) {
                 begin_key_capture();
             }
-            let Some((mut g, scale, mon, bar, docked)) = with_dock(|d| {
+            let Some((mut g, scale, mon, bar, docked, over_full)) = with_dock(|d| {
+                // Over a fullscreen app (the dock hidden for it, or peeking over it).
+                let over_full = d.fullscreen || d.peek.is_some() || d.fullscreen_in_front();
+                d.stop_peek();
+                d.peek_asked = false;
+                d.held_full = None;
                 d.hover = None;
                 d.update_hover(None);
                 d.search_span = Some((d.bar_l, d.bar_r));
@@ -971,7 +1010,13 @@ fn perform(hwnd: HWND, action: Action) {
                 d.reveal();
                 d.layout();
                 d.scene.swift = true;
-                d.redraw();
+                if d.fullscreen {
+                    // The search bar comes with Start, without waiting for the shell to say
+                    // the fullscreen app isn't in front anymore.
+                    d.set_fullscreen(false);
+                } else {
+                    d.redraw();
+                }
                 let bar = RECT {
                     left: d.win.left + d.bar_l as i32,
                     top: d.win.top,
@@ -979,7 +1024,7 @@ fn perform(hwnd: HWND, action: Action) {
                     bottom: d.win.top + d.s(d.bar_h()) as i32,
                 };
                 let docked: Vec<String> = d.pins.iter().flat_map(|p| [Some(p.launch.clone()), p.target.clone()]).flatten().collect();
-                (d.scene.g.clone(), d.scale, d.mon, bar, docked)
+                (d.scene.g.clone(), d.scale, d.mon, bar, docked, over_full)
             }) else {
                 return;
             };
@@ -987,6 +1032,13 @@ fn perform(hwnd: HWND, action: Action) {
             with_dock(|d| {
                 d.searching = false;
                 d.search_span = None;
+                // Closed from the dock (Windows key twice) over a fullscreen app: the dock
+                // stays up a moment, the way the taskbar comes up with Windows' Start.
+                if std::mem::take(&mut d.peek_asked) && over_full {
+                    d.start_peek();
+                } else if let Some(full) = d.held_full.take() {
+                    d.set_fullscreen(full);
+                }
                 d.scene.swift = true;
                 if !picks.is_empty() {
                     for p in &picks {
@@ -1244,6 +1296,13 @@ impl Dock {
 
     /// A fullscreen app came to the front (or went away): the dock steps out of its way.
     fn set_fullscreen(&mut self, full: bool) {
+        if self.peek.is_some() || self.peek_asked {
+            // Staying up over it for now: settled when the peek ends.
+            self.held_full = Some(full);
+            if full {
+                return;
+            }
+        }
         if self.fullscreen == full {
             return;
         }
@@ -1251,7 +1310,7 @@ impl Dock {
         let fg = unsafe { GetForegroundWindow() };
         log!(
             "dock: fullscreen app {} ({} of {})",
-            if full { "opened, hiding" } else { "closed, showing" },
+            if full { "in front, hiding" } else { "not in front, showing" },
             class_name(fg),
             crate::util::process_path(crate::util::window_pid(fg)).and_then(|p| p.rsplit('\\').next().map(String::from)).unwrap_or_default()
         );
@@ -1267,6 +1326,94 @@ impl Dock {
         } else {
             self.place_window();
             self.redraw();
+        }
+    }
+
+    /// Start was closed from the dock over a fullscreen app: the dock stays up over it, so
+    /// the clock and the tray can be seen, until a key or a click goes to the app or the
+    /// cursor has been away from the dock for a while.
+    fn start_peek(&mut self) {
+        if self.fullscreen {
+            // The app has the foreground back already, and the dock hid for it.
+            self.fullscreen = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.place_window();
+        }
+        self.peek = Some(Peek::default());
+        PEEKING.store(true, Ordering::SeqCst);
+        self.reveal();
+        self.raise();
+        unsafe { SetTimer(Some(self.hwnd), TIMER_PEEK, 50, None) };
+        log!("dock: Start closed from the dock over a fullscreen app; staying up over it");
+    }
+
+    /// The peek is over (Start opened again: it just stops).
+    fn stop_peek(&mut self) {
+        if self.peek.take().is_some() {
+            PEEKING.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+            }
+        }
+    }
+
+    /// The peek is over: the dock hides again if the fullscreen app is (still) in front.
+    fn end_peek(&mut self, why: &str) {
+        if self.peek.is_none() {
+            return;
+        }
+        self.stop_peek();
+        let full = self.held_full.take() == Some(true) || self.fullscreen_in_front();
+        log!("dock: peek over ({why}){}", if full { ", hiding again" } else { "" });
+        if full {
+            self.conceal();
+            self.set_fullscreen(true);
+        }
+    }
+
+    fn on_peek_tick(&mut self) {
+        let Some(mut p) = self.peek else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+            }
+            return;
+        };
+        p.ticks += 1;
+        if p.ticks <= 6 {
+            // The app takes the foreground back as Start closes, and may put itself on top.
+            self.raise();
+        }
+        let open = menu::is_open()
+            || crate::preview::is_visible()
+            || crate::calendar::is_open()
+            || crate::mixer::is_open()
+            || crate::overflow::is_open()
+            || self.drag.is_some()
+            || self.pressed.is_some()
+            || self.resize.is_some();
+        if open || self.cursor_on_bar() {
+            p.idle = 0;
+        } else if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|b| unsafe { GetAsyncKeyState(b.0 as i32) } < 0) {
+            self.end_peek("a click outside it");
+            return;
+        } else {
+            p.idle += 1;
+            if p.idle >= PEEK_IDLE_TICKS {
+                self.end_peek("the cursor stayed away");
+                return;
+            }
+        }
+        self.peek = Some(p);
+    }
+
+    /// To the top of the always-on-top windows (above a fullscreen app that's one too).
+    fn raise(&self) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(self.overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         }
     }
 
@@ -1331,7 +1478,7 @@ impl Dock {
     /// Slides the dock off the bottom of the screen; once it's gone, only a strip along the
     /// screen edge (as wide as the bar) still takes the mouse, to bring it back.
     fn conceal(&mut self) {
-        if !self.revealed || !self.settings.autohide {
+        if !self.revealed || !self.settings.autohide || self.peek.is_some() {
             return;
         }
         self.revealed = false;
@@ -1354,6 +1501,11 @@ impl Dock {
         if self.searching || menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
             return true;
         }
+        self.cursor_on_bar()
+    }
+
+    /// The cursor is on the bar, or the strip below it.
+    fn cursor_on_bar(&self) -> bool {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -1363,7 +1515,8 @@ impl Dock {
     }
 
     fn on_autohide_tick(&mut self) {
-        if !self.settings.autohide || !self.revealed || self.fullscreen {
+        // A peek decides itself when the dock goes.
+        if !self.settings.autohide || !self.revealed || self.fullscreen || self.peek.is_some() {
             return;
         }
         if self.fullscreen_in_front() {
@@ -2920,6 +3073,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     log!("dock: Start didn't take the keyboard; letting held keys out");
                     end_key_capture();
                 }
+                TIMER_PEEK => {
+                    with_dock(|d| d.on_peek_tick());
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -2944,10 +3100,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
+        WM_APP_PEEK_END => {
+            with_dock(|d| d.end_peek("a key"));
+            return LRESULT(0);
+        }
         crate::start::WM_APP_START_KEY => {
             // A tap of the Windows key: Start, or Start closed again. Not over a busy menu.
             log!("dock: Windows key tapped (Start {})", if crate::start::is_open() { "open, closing" } else { "closed, opening" });
             if crate::start::is_open() {
+                with_dock(|d| d.peek_asked = true);
                 crate::start::close();
                 return LRESULT(0);
             }
