@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "win-dock"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "velopack",
  "windows 0.61.3",
