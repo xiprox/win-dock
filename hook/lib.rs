@@ -14,6 +14,12 @@
 //! property, except the ones the dock forwards to explorer itself (it names their hash in
 //! "WinDockFwd" while it sends).
 //!
+//! Task View covers the screen from a layer (z-order band) above ordinary windows, and only
+//! the shell may move a window into another band. While Task View is open the dock asks, with
+//! the registered message "WinDockSetBand" sent to explorer's taskband, to be lifted into
+//! Task View's band; it's done from here, in explorer. Only the windows named by the taskband's
+//! "WinDockBar" and "WinDockLabels" properties (the dock's bar and its hover labels) are moved.
+//!
 //! build.rs compiles this file into win_dock_hook.dll, which win-dock.exe embeds. No crates:
 //! the few user32 calls it needs are declared here.
 
@@ -48,6 +54,20 @@ unsafe extern "system" {
     fn GetPropW(hwnd: Hwnd, name: *const u16) -> isize;
     fn IsWindow(hwnd: Hwnd) -> i32;
     fn SendMessageTimeoutW(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam, flags: u32, timeout: u32, result: *mut usize) -> isize;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+}
+
+const HWND_TOPMOST: Hwnd = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+
+// Not in user32.lib (undocumented): imported from the DLL by name.
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Moves a window into a z-order band. Only the shell may.
+    fn SetWindowBand(hwnd: Hwnd, after: Hwnd, band: u32) -> i32;
 }
 
 const WM_USER: u32 = 0x0400;
@@ -79,6 +99,39 @@ const fn wide<const N: usize>(s: &[u8; N]) -> [u16; N] {
 static SINK: [u16; 12] = wide(b"WinDockSink\0");
 static TRAY_SINK: [u16; 16] = wide(b"WinDockTraySink\0");
 static FWD: [u16; 11] = wide(b"WinDockFwd\0");
+static BAR: [u16; 11] = wide(b"WinDockBar\0");
+static LABELS: [u16; 14] = wide(b"WinDockLabels\0");
+static SET_BAND: [u16; 15] = wide(b"WinDockSetBand\0");
+static SET_BAND_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The bands the dock may be moved to: the desktop's (1, every ordinary window's) and Task
+/// View's (5).
+fn allowed_band(band: u32) -> bool {
+    matches!(band, 1 | 5)
+}
+
+/// "WinDockSetBand" (wParam: one of the dock's windows, lParam: the band), sent to the
+/// taskband.
+unsafe fn set_band(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) {
+    use std::sync::atomic::Ordering;
+    let mut id = SET_BAND_MSG.load(Ordering::Relaxed);
+    if id == 0 {
+        id = unsafe { RegisterWindowMessageW(SET_BAND.as_ptr()) };
+        SET_BAND_MSG.store(id, Ordering::Relaxed);
+    }
+    if msg != id || !allowed_band(lp as u32) {
+        return;
+    }
+    unsafe {
+        let win = wp as Hwnd;
+        let ours = win != 0 && (GetPropW(hwnd, BAR.as_ptr()) == win || GetPropW(hwnd, LABELS.as_ptr()) == win);
+        if ours && IsWindow(win) != 0 {
+            SetWindowBand(win, 0, lp as u32);
+            // And to the top of the band's always-on-top windows (above Task View itself).
+            SetWindowPos(win, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
 
 const WM_COPYDATA: u32 = 0x004A;
 /// dwData of Shell_NotifyIcon's WM_COPYDATA, and of the same passed on to the dock.
@@ -146,6 +199,8 @@ pub unsafe extern "system" fn call_wnd_proc(code: i32, wp: Wparam, lp: Lparam) -
             let c = &*(lp as *const CwpStruct);
             if c.message == WM_COPYDATA {
                 relay_notify(c.hwnd, c.wParam, c.lParam);
+            } else if c.message >= 0xC000 {
+                set_band(c.hwnd, c.message, c.wParam, c.lParam);
             } else {
                 relay(c.hwnd, c.message, c.wParam, c.lParam);
             }

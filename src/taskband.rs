@@ -223,6 +223,10 @@ pub fn hook_explorer() {
             return;
         }
         let _ = SetPropW(band, w!("WinDockSink"), Some(HANDLE(sink.0)));
+        // The windows explorer may lift above Task View (set_band).
+        let (bar, labels) = crate::dock::windows();
+        let _ = SetPropW(band, w!("WinDockBar"), Some(HANDLE(bar.0)));
+        let _ = SetPropW(band, w!("WinDockLabels"), Some(HANDLE(labels.0)));
         let explorer_tray = crate::tray::explorer_tray();
         let mut tray = HWND::default();
         if let Some(ours) = crate::tray::our_hwnd() {
@@ -240,6 +244,32 @@ pub fn hook_explorer() {
     }
 }
 
+// Not in user32.lib (undocumented): imported from the DLL by name.
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The z-order band a window is in (1: the desktop's, every ordinary window's).
+    fn GetWindowBand(hwnd: HWND, band: *mut u32) -> windows::core::BOOL;
+}
+
+/// The z-order band a window is in.
+pub fn window_band(hwnd: HWND) -> Option<u32> {
+    let mut band = 0u32;
+    unsafe { GetWindowBand(hwnd, &mut band) }.as_bool().then_some(band)
+}
+
+/// Asks explorer, through the hook, to move one of the dock's windows into a z-order band
+/// (Task View's, to show above it, or back to the desktop's). Returns the band it's in
+/// afterwards.
+pub fn set_band(win: HWND, band: u32) -> Option<u32> {
+    let target = HOOK.with(|h| h.borrow().as_ref().map(|h| h.band))?;
+    unsafe {
+        let msg = RegisterWindowMessageW(w!("WinDockSetBand"));
+        let mut result = 0usize;
+        SendMessageTimeoutW(target, msg, WPARAM(win.0 as usize), LPARAM(band as isize), SMTO_ABORTIFHUNG, 500, Some(&mut result));
+    }
+    window_band(win)
+}
+
 fn unhook_explorer() {
     let Some(h) = HOOK.with(|h| h.borrow_mut().take()) else { return };
     unsafe {
@@ -248,6 +278,8 @@ fn unhook_explorer() {
         }
         if IsWindow(Some(h.band)).as_bool() {
             let _ = RemovePropW(h.band, w!("WinDockSink"));
+            let _ = RemovePropW(h.band, w!("WinDockBar"));
+            let _ = RemovePropW(h.band, w!("WinDockLabels"));
         }
         if !h.tray.is_invalid() && IsWindow(Some(h.tray)).as_bool() {
             let _ = RemovePropW(h.tray, w!("WinDockTraySink"));

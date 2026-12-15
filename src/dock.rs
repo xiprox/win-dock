@@ -24,7 +24,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_RBUTTON, VK_RWIN,
+    TrackMouseEvent, VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN,
 };
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -90,6 +90,13 @@ const PEEK_IDLE_TICKS: u32 = 100;
 const TIMER_PEEK_GONE: usize = 27;
 /// From the keyboard hook: a key went down during a peek.
 const WM_APP_PEEK_END: u32 = WM_APP + 11;
+/// From the WinEvent hook: another window came to the front (wParam: it).
+const WM_APP_FOREGROUND: u32 = WM_APP + 12;
+/// While Task View is open: every 100 ms, the dock checks it's still above it.
+const TIMER_TASK_VIEW: usize = 28;
+/// The z-order bands of ordinary windows and of Task View (taskband::set_band).
+const BAND_DESKTOP: u32 = 1;
+const BAND_TASK_VIEW: u32 = 5;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const HSHELL_REDRAW: usize = 6;
@@ -124,6 +131,8 @@ pub fn start_logo_parts(scale: f32) -> (f32, f32) {
 }
 
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// The window of the hover labels, above the bar.
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static DIRTY_POSTED: AtomicBool = AtomicBool::new(false);
 static HIDING_TASKBAR: AtomicBool = AtomicBool::new(false);
 /// A peek is on (Dock::peek), for the keyboard hook.
@@ -341,6 +350,10 @@ struct Dock {
     peek: Option<Peek>,
     /// The peek is over and the dock is sliding away (TIMER_PEEK_GONE).
     peek_leaving: bool,
+    /// Task View is open, and the dock shows above it.
+    over_task_view: bool,
+    /// Times it had to go back above Task View since it opened (TIMER_TASK_VIEW).
+    task_view_lifts: u32,
     /// Start is being closed from the dock (the Windows key again, a click on the bar): over a
     /// fullscreen app, a peek follows.
     peek_asked: bool,
@@ -398,6 +411,7 @@ pub fn run(opts: Options) {
         let hwnd = create_surface_window(w!("WinDock"), hinst, first);
         let overlay = create_surface_window(w!("WinDockOverlay"), hinst, first);
         DOCK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        OVERLAY_HWND.store(overlay.0 as isize, Ordering::SeqCst);
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
 
         let taskbar_hider = if opts.hide_taskbar {
@@ -465,6 +479,8 @@ pub fn run(opts: Options) {
             search_span: None,
             peek: None,
             peek_leaving: false,
+            over_task_view: false,
+            task_view_lifts: 0,
             peek_asked: false,
             held_full: None,
         };
@@ -644,6 +660,11 @@ pub fn emergency_restore() {
     if HIDING_TASKBAR.swap(false, Ordering::SeqCst) {
         taskbar::restore_from_state_file();
     }
+}
+
+/// The dock's windows: the bar's, and its hover labels'.
+pub fn windows() -> (HWND, HWND) {
+    (HWND(DOCK_HWND.load(Ordering::SeqCst) as _), HWND(OVERLAY_HWND.load(Ordering::SeqCst) as _))
 }
 
 pub fn post_close() {
@@ -867,6 +888,10 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
         // Explorer re-raises its (hidden) taskbar on activation changes; take the top back
         // so the next Shell_NotifyIcon call still finds us first.
         tray::reassert_topmost();
+        let h = DOCK_HWND.load(Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_APP_FOREGROUND, WPARAM(hwnd.0 as usize), LPARAM(0));
+        }
     }
     let relevant = if event == EVENT_OBJECT_DESTROY {
         KNOWN.with(|k| k.try_borrow().map(|k| k.contains(&(hwnd.0 as isize))).unwrap_or(true))
@@ -1347,6 +1372,86 @@ impl Dock {
         }
     }
 
+    /// Task View is explorer's full-screen XAML host in front, not Alt+Tab's (open while Alt
+    /// is held).
+    fn is_task_view(&self, fg: HWND) -> bool {
+        if fg.is_invalid() || class_name(fg) != "XamlExplorerHostIslandWindow" {
+            return false;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(fg, &mut r);
+            if GetAsyncKeyState(VK_MENU.0 as i32) < 0 {
+                return false;
+            }
+        }
+        let m = self.mon;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+
+    /// Another window came to the front. Task View: the dock comes up above it (explorer lifts
+    /// it into Task View's z-order band), the way the taskbar shows in Task View; anything
+    /// else after it: back down with the ordinary windows.
+    fn on_foreground(&mut self, fg: HWND) {
+        let tv = self.is_task_view(fg);
+        if tv == self.over_task_view {
+            return;
+        }
+        if tv {
+            let band = crate::taskband::set_band(self.hwnd, BAND_TASK_VIEW);
+            if band != Some(BAND_TASK_VIEW) {
+                log!("dock: Task View opened; explorer couldn't lift the dock (band {band:?})");
+                return;
+            }
+            crate::taskband::set_band(self.overlay, BAND_TASK_VIEW);
+            self.over_task_view = true;
+            self.task_view_lifts = 0;
+            self.stop_peek();
+            if self.fullscreen {
+                // It hid for a fullscreen app, now behind Task View.
+                self.set_fullscreen(false);
+            }
+            self.reveal();
+            log!("dock: Task View opened; lifted the dock into its band (on top: {})", self.on_top());
+            unsafe { SetTimer(Some(self.hwnd), TIMER_TASK_VIEW, 100, None) };
+        } else {
+            self.over_task_view = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TASK_VIEW);
+            }
+            let band = crate::taskband::set_band(self.hwnd, BAND_DESKTOP);
+            crate::taskband::set_band(self.overlay, BAND_DESKTOP);
+            log!("dock: Task View closed; the dock is back in z-order band {band:?} (lifted again {} time(s))", self.task_view_lifts);
+        }
+    }
+
+    /// Whether the dock is the window at the bottom of its bar (nothing covers it there).
+    fn on_top(&self) -> bool {
+        let pt = POINT { x: self.win.left + ((self.bar_l + self.bar_r) / 2.0) as i32, y: self.win.bottom - 2 };
+        unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) == self.hwnd }
+    }
+
+    /// TIMER_TASK_VIEW: Task View brings itself to the front as it finishes opening (and when
+    /// its content changes): the dock goes back above it.
+    fn on_task_view_tick(&mut self) {
+        if !self.over_task_view {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TASK_VIEW);
+            }
+            return;
+        }
+        if self.on_top() {
+            return;
+        }
+        crate::taskband::set_band(self.hwnd, BAND_TASK_VIEW);
+        crate::taskband::set_band(self.overlay, BAND_TASK_VIEW);
+        self.raise();
+        self.task_view_lifts += 1;
+        if self.task_view_lifts == 1 {
+            log!("dock: Task View came over the dock; lifted it again (on top: {})", self.on_top());
+        }
+    }
+
     /// Start was closed from the dock over a fullscreen app: the dock stays up over it, so
     /// the clock and the tray can be seen, until a key or a click goes to the app or the
     /// cursor has been away from the dock for a while.
@@ -1565,7 +1670,7 @@ impl Dock {
     /// Whatever keeps a revealed auto-hide dock up: the cursor on the bar (or the strip
     /// below it), an open pop-up or preview, a drag or resize.
     fn wants_up(&self) -> bool {
-        if self.searching || menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
+        if self.searching || self.over_task_view || menu::is_open() || crate::preview::is_visible() || self.drag.is_some() || self.pressed.is_some() || self.resize.is_some() {
             return true;
         }
         self.cursor_on_bar()
@@ -3066,6 +3171,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             }
                         }
                         d.on_explorer_restart_check();
+                        if d.over_task_view {
+                            // In case Task View closed without another window coming to the
+                            // front (or the news was missed): back down when it's gone.
+                            d.on_foreground(unsafe { GetForegroundWindow() });
+                        }
                         if d.settings.autohide {
                             // No appbar, no ABN_FULLSCREENAPP: look for fullscreen apps here.
                             let full = d.fullscreen_in_front();
@@ -3217,6 +3327,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_PEEK_GONE => {
                     with_dock(|d| d.on_peek_gone());
                 }
+                TIMER_TASK_VIEW => {
+                    with_dock(|d| d.on_task_view_tick());
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -3243,6 +3356,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_PEEK_END => {
             with_dock(|d| d.end_peek("a key"));
+            return LRESULT(0);
+        }
+        WM_APP_FOREGROUND => {
+            with_dock(|d| d.on_foreground(HWND(wp.0 as _)));
             return LRESULT(0);
         }
         crate::start::WM_APP_START_KEY => {
