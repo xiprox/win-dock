@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0](https://github.com/xiprox/win-dock/compare/v0.3.1...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* reorder tray icons by dragging them, in the dock and the overflow ([25ad53e](https://github.com/xiprox/win-dock/commit/25ad53e6c8cc6d6ba8a3aaabfd2a01863885130e))
+* tap the Windows key twice over a fullscreen game to see the dock ([0856e42](https://github.com/xiprox/win-dock/commit/0856e4267a6158525f40778ab22d4883345bd85b))
+* the dock shows in Task View ([54fcb5a](https://github.com/xiprox/win-dock/commit/54fcb5a6df71a16c14544168787c897d5c4a94d2))
+* the dock slides away when a peek over a fullscreen app ends ([c09378e](https://github.com/xiprox/win-dock/commit/c09378ee07541c8791bd906a182391ba435fb002))
+
 ## [0.3.1](https://github.com/xiprox/win-dock/compare/v0.3.0...v0.3.1) (2026-12-13)
 
 
