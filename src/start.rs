@@ -157,6 +157,16 @@ thread_local! {
     /// costs.
     static ICONS: RefCell<HashMap<(String, u32), Option<Surface>>> = RefCell::new(HashMap::new());
     static TEXTS: RefCell<HashMap<(String, u32, u32, u32), Option<Surface>>> = RefCell::new(HashMap::new());
+    /// The graphics device (Gfx::generation) they were drawn with.
+    static DRAWN_WITH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Drops the kept icons and text if the graphics device was replaced since: they're blank.
+fn drop_stale(g: &Gfx) {
+    if DRAWN_WITH.replace(g.generation()) != g.generation() {
+        ICONS.with(|c| c.borrow_mut().clear());
+        TEXTS.with(|c| c.borrow_mut().clear());
+    }
 }
 
 /// Icons read on the icon thread: pixels per (app id, size).
@@ -612,6 +622,7 @@ impl State {
 
     fn text_in(&mut self, t: &str, size: f32, bold: bool, font: u8, max_w: f32, alpha: f32) -> Option<Surface> {
         let key = (t.to_string(), (size * self.s * 10.0) as u32 + if bold { 100_000 } else { 0 } + font as u32 * 1_000_000, max_w as u32, (alpha * 100.0) as u32);
+        drop_stale(&self.g);
         if let Some(v) = TEXTS.with(|c| c.borrow().get(&key).cloned()) {
             return v;
         }
@@ -629,6 +640,7 @@ impl State {
 
     fn icon(&mut self, id: &str, px: f32) -> Option<Surface> {
         let key = (id.to_string(), px as u32);
+        drop_stale(&self.g);
         if let Some(v) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
             return v;
         }

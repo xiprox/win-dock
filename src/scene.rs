@@ -133,6 +133,8 @@ pub struct Scene {
     implicit: ImplicitAnimationCollection,
     items: HashMap<String, ItemVis>,
     surfaces: HashMap<String, Option<Surface>>,
+    /// The graphics device (Gfx::generation) the surfaces were drawn with.
+    drawn_with: u32,
     dying: Vec<(ContainerVisual, Instant)>,
     _ov_target: DesktopWindowTarget,
     /// The hover label: a small card like the pop-ups (blurred backdrop, tint, hairline
@@ -308,6 +310,7 @@ impl Scene {
             implicit,
             items: HashMap::new(),
             surfaces: HashMap::new(),
+            drawn_with: 0,
             dying: Vec::new(),
             _ov_target: ov_target,
             label,
@@ -426,6 +429,24 @@ impl Scene {
         let _ = self.border_geom.SetCornerRadius(Vector2 { X: 18.0 * scale - 0.5, Y: 18.0 * scale - 0.5 });
     }
 
+    /// Whether the graphics device was replaced since the items were drawn, which leaves
+    /// them blank until the next sync.
+    pub fn is_stale(&self) -> bool {
+        self.drawn_with != self.g.generation()
+    }
+
+    /// Has the next sync draw everything again.
+    fn forget_drawn(&mut self) {
+        self.drawn_with = self.g.generation();
+        self.surfaces.clear();
+        for iv in self.items.values_mut() {
+            iv.key.clear();
+            // The badge goes by the size.
+            iv.size = (0.0, 0.0);
+        }
+        self.label_text.clear();
+    }
+
     fn scalar(&self, to: f32, ms: f32) -> Result<ScalarKeyFrameAnimation> {
         let a = self.g.c.CreateScalarKeyFrameAnimation()?;
         a.InsertKeyFrameWithEasingFunction(1.0, to, &self.g.ease)?;
@@ -448,6 +469,9 @@ impl Scene {
     }
 
     fn try_sync(&mut self, bar: (f32, f32, f32, f32), specs: &[ItemSpec]) -> Result<()> {
+        if self.is_stale() {
+            self.forget_drawn();
+        }
         let c = self.g.c.clone();
         let off = Vector2 { X: bar.0, Y: bar.1 };
         let size = Vector2 { X: bar.2 - bar.0, Y: bar.3 - bar.1 };

@@ -903,6 +903,17 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     }
 }
 
+/// The graphics device can go away under the dock (the driver restarted or was updated, the
+/// display setup changed): makes a new one, draws the dock again, and closes the pop-ups,
+/// whose contents went blank.
+fn check_graphics() {
+    if with_dock(|d| d.renew_graphics()) == Some(true) {
+        crate::start::close();
+        menu::close();
+        crate::preview::hide();
+    }
+}
+
 /// Our own menu (menu.rs), drawn with the dock's compositor; runs modally like
 /// TrackPopupMenu. `pt` is where the menu's bottom edge goes.
 fn show_menu(_hwnd: HWND, entries: &[Entry], pt: POINT) -> Option<Cmd> {
@@ -2162,6 +2173,17 @@ impl Dock {
         }
     }
 
+    /// Makes a new graphics device if it's gone, and draws the dock again. Returns whether it
+    /// had to be replaced.
+    fn renew_graphics(&mut self) -> bool {
+        let renewed = self.scene.g.renew_if_lost();
+        // Stale without that: a pop-up noticed first, and has the new one already.
+        if self.scene.is_stale() {
+            self.redraw();
+        }
+        renewed
+    }
+
     /// Describes the current model to the scene, which animates whatever changed.
     fn redraw(&mut self) {
         if self.fullscreen {
@@ -3158,6 +3180,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 TIMER_SLOW => {
+                    check_graphics();
                     let pruned = tray::prune_dead();
                     // Again after explorer restarted.
                     crate::taskband::hook_explorer();
@@ -3547,6 +3570,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            check_graphics();
             with_dock(|d| {
                 d.set_appbar_pos();
                 d.layout();

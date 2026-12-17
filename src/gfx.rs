@@ -3,16 +3,23 @@
 //!
 //! Content (icons, text) is drawn once into a surface; everything that moves is a visual
 //! property animated by the system compositor, off our thread.
+//!
+//! The graphics device behind the surfaces can go away while the dock runs: the driver
+//! restarts or is updated, or the display setup changes. Nothing can be drawn with it then,
+//! and what it drew is blank. `Gfx::renew_if_lost` puts a new device in its place, and
+//! whoever keeps surfaces draws them again when `Gfx::generation` has changed.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 
 use windows::Foundation::{Size, TimeSpan};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionGraphicsDevice, CompositionLinearGradientBrush, CompositionMappingMode, CompositionSurfaceBrush, Compositor, ContainerVisual,
+    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionLinearGradientBrush, CompositionMappingMode, CompositionSurfaceBrush, Compositor, ContainerVisual,
     CubicBezierEasingFunction,
 };
 use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, POINT, SIZE};
@@ -22,11 +29,11 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWA
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop, ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions};
 use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY};
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -81,6 +88,11 @@ pub struct Gfx {
     pub c: Compositor,
     queue: DispatcherQueueController,
     gdev: CompositionGraphicsDevice,
+    /// The device `gdev` draws with, shared by every copy.
+    device: Rc<RefCell<Device>>,
+    generation: Rc<Cell<u32>>,
+    /// A failed drawing is logged once per device.
+    failure_logged: Rc<Cell<bool>>,
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     formats: HashMap<(u32, bool, u8), IDWriteTextFormat>,
@@ -106,8 +118,47 @@ fn create_d3d(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     device.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
+/// A Direct3D device, and the factory that tells whether the adapters are still the ones it
+/// was made for.
+struct Device {
+    d3d: ID3D11Device,
+    factory: Option<IDXGIFactory1>,
+}
+
+impl Device {
+    fn new() -> Result<Self> {
+        Ok(Self::from_d3d(create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?))
+    }
+
+    fn from_d3d(d3d: ID3D11Device) -> Self {
+        let factory = d3d.cast::<IDXGIDevice>().and_then(|d| unsafe { d.GetAdapter()?.GetParent() }).ok();
+        Device { d3d, factory }
+    }
+
+    fn d2d(&self) -> Result<ID2D1Device> {
+        unsafe { D2D1CreateDevice(&self.d3d.cast::<IDXGIDevice>()?, None) }
+    }
+
+    /// Why the device can't be used any more, if it can't.
+    fn lost(&self) -> Option<String> {
+        unsafe {
+            if let Err(e) = self.d3d.GetDeviceRemovedReason() {
+                return Some(e.to_string());
+            }
+            match &self.factory {
+                Some(f) if !f.IsCurrent().as_bool() => Some("the graphics adapters changed".into()),
+                _ => None,
+            }
+        }
+    }
+}
+
 impl Gfx {
     pub fn new() -> Result<Self> {
+        Self::with_device(Device::new()?)
+    }
+
+    fn with_device(device: Device) -> Result<Self> {
         unsafe {
             // The compositor needs a DispatcherQueue on this thread; our GetMessage loop
             // pumps it.
@@ -117,14 +168,43 @@ impl Gfx {
                 apartmentType: DQTAT_COM_STA,
             })?;
             let c = Compositor::new()?;
-            let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d(D3D_DRIVER_TYPE_WARP))?;
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            let d2d = D2D1CreateDevice(&dxgi, None)?;
-            let gdev = c.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)?;
+            let gdev = c.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device.d2d()?)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.2, Y: 0.85 }, Vector2 { X: 0.25, Y: 1.0 })?;
-            Ok(Gfx { c, queue, gdev, dwrite, wic, formats: HashMap::new(), ease })
+            let device = Rc::new(RefCell::new(device));
+            Ok(Gfx { c, queue, gdev, device, generation: Default::default(), failure_logged: Default::default(), dwrite, wic, formats: HashMap::new(), ease })
+        }
+    }
+
+    /// Goes up with each new device: surfaces drawn under an earlier one are blank.
+    pub fn generation(&self) -> u32 {
+        self.generation.get()
+    }
+
+    /// Replaces the graphics device if it's gone. Returns whether it did: everything drawn
+    /// so far then has to be drawn again.
+    pub fn renew_if_lost(&self) -> bool {
+        let Some(why) = self.device.borrow().lost() else { return false };
+        let renewed = Device::new().and_then(|d| {
+            unsafe { self.gdev.cast::<ICompositionGraphicsDeviceInterop>()?.SetRenderingDevice(&d.d2d()?)? };
+            Ok(d)
+        });
+        match renewed {
+            Ok(d) => {
+                *self.device.borrow_mut() = d;
+                self.generation.set(self.generation.get() + 1);
+                self.failure_logged.set(false);
+                crate::log!("gfx: the graphics device was lost ({why}), made a new one");
+                true
+            }
+            Err(e) => {
+                // Tried again at the next look (dock.rs) or drawing.
+                if !self.failure_logged.replace(true) {
+                    crate::log!("gfx: the graphics device was lost ({why}), and there's no new one yet: {e}");
+                }
+                false
+            }
         }
     }
 
@@ -182,14 +262,17 @@ impl Gfx {
     /// A w×h surface drawn once with Direct2D.
     pub fn surface(&self, w: f32, h: f32, draw: impl FnOnce(&ID2D1DeviceContext)) -> Option<Surface> {
         let (wi, hi) = (w.ceil().max(1.0), h.ceil().max(1.0));
-        let surf = self
-            .gdev
-            .CreateDrawingSurface(Size { Width: wi, Height: hi }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
-            .ok()?;
-        let interop: ICompositionDrawingSurfaceInterop = surf.cast().ok()?;
+        let begun = self.begin(wi, hi).or_else(|e| if self.renew_if_lost() { self.begin(wi, hi) } else { Err(e) });
+        let (surf, interop, dc, off) = match begun {
+            Ok(v) => v,
+            Err(e) => {
+                if !self.failure_logged.replace(true) {
+                    crate::log!("gfx: drawing failed: {e}");
+                }
+                return None;
+            }
+        };
         unsafe {
-            let mut off = POINT::default();
-            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut off).ok()?;
             // The surface may live inside a shared atlas: stay inside our update rect.
             dc.SetTransform(&Matrix3x2::translation(off.x as f32, off.y as f32));
             dc.PushAxisAlignedClip(&rect(0.0, 0.0, wi, hi), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -201,6 +284,17 @@ impl Gfx {
         }
         let brush = self.c.CreateSurfaceBrushWithSurface(&surf).ok()?;
         Some(Surface { brush, w: wi, h: hi })
+    }
+
+    /// A new surface, ready to be drawn on at the offset.
+    fn begin(&self, w: f32, h: f32) -> Result<(CompositionDrawingSurface, ICompositionDrawingSurfaceInterop, ID2D1DeviceContext, POINT)> {
+        let surf = self
+            .gdev
+            .CreateDrawingSurface(Size { Width: w, Height: h }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+        let interop: ICompositionDrawingSurfaceInterop = surf.cast()?;
+        let mut off = POINT::default();
+        let dc = unsafe { interop.BeginDraw(None, &mut off)? };
+        Ok((surf, interop, dc, off))
     }
 
     fn format(&mut self, size: f32, bold: bool, font: u8) -> Option<IDWriteTextFormat> {
@@ -362,5 +456,56 @@ fn wic_pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Option<(Vec<u
             }
             Some((px, w, h))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D11on12::D3D11On12CreateDevice;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device5,
+    };
+    use windows::core::IUnknown;
+
+    /// A device that can be removed at will: Direct3D 11 on top of a Direct3D 12 one, which
+    /// has a call for it. Only this process's device goes; the driver isn't touched.
+    fn removable() -> Result<(Device, ID3D12Device5)> {
+        unsafe {
+            let mut d12: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(None::<&IUnknown>, D3D_FEATURE_LEVEL_11_0, &mut d12)?;
+            let d12 = d12.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let queue: ID3D12CommandQueue = d12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+            let mut d11 = None;
+            D3D11On12CreateDevice(&d12, D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 as u32, None, Some(&[Some(queue.cast()?)]), 0, Some(&mut d11), None, None)?;
+            Ok((Device::from_d3d(d11.ok_or_else(|| windows::core::Error::from(E_FAIL))?), d12))
+        }
+    }
+
+    #[test]
+    fn drawing_goes_on_after_the_graphics_device_is_lost() {
+        let made = removable().and_then(|(device, d12)| Ok((Gfx::with_device(device)?, d12)));
+        let (g, d12) = match made {
+            Ok(v) => v,
+            Err(e) => {
+                println!("skipped: no Direct3D 12 or compositor here ({e})");
+                return;
+            }
+        };
+        let draw = || g.surface(8.0, 8.0, |dc| Gfx::fill_rect(dc, rect(0.0, 0.0, 8.0, 8.0), Rgba(1.0, 1.0, 1.0, 1.0)));
+        assert!(draw().is_some());
+        assert!(!g.renew_if_lost());
+
+        unsafe { d12.RemoveDevice() };
+        assert!(g.device.borrow().lost().is_some());
+        // What used to happen from here on: nothing could be drawn.
+        assert!(g.begin(8.0, 8.0).is_err());
+
+        assert!(draw().is_some());
+        assert_eq!(g.generation(), 1);
+        // The new one is fine, so it's kept.
+        assert!(!g.renew_if_lost());
+        g.shutdown();
     }
 }
