@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/xiprox/win-dock/compare/v0.4.0...v0.4.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* icons and text come back after a display or driver change ([3995cbc](https://github.com/xiprox/win-dock/commit/3995cbc0cddb146b6f480f50f540ccd664b9d6bf))
+
 ## [0.4.0](https://github.com/xiprox/win-dock/compare/v0.3.1...v0.4.0) (2026-12-15)
 
 
